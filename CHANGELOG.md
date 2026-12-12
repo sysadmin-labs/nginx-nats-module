@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.1.1 (2026-12-12)
+
+- **A refused connect is reported once, and with the right reason.**  Every
+  error path in `_nats_process_buffer_msg` closes the connection itself and
+  then returned `NGX_ERROR`, on which `ngx_nats_read_from_nats` closed a
+  second time with `BAD_PROTOCOL`.  A wrong password was therefore reported
+  correctly and then once more as `sent something that is not the NATS
+  protocol`, which is a wrong diagnosis, and the second call worked on a
+  connection that was already gone.  Those paths return `NGX_ABORT` now,
+  which the caller takes as "closed, with the reason it knew".
+
+  v0.1.0 listed this as "a refused connect is silent", with
+  `ngx_nats_close_connection` never reached.  That was wrong: the path is
+  reached, and both lines were in the log.  The trace that said otherwise
+  wrote through `nd->log` and was read back with a grep that did not match
+  what the lines really say.
+
+- **The text the server sends can no longer forge a log line.**  The error
+  line printed `%V` on the whole read buffer, so everything it still held
+  came along, the trailing CRLF included: that is where the broken lines in
+  the log came from.  Worse, the text arrives from the network unchanged, so
+  a `\n` inside it ended a log line and started one of the server's own
+  making -- with its own date, pid and level, indistinguishable from a line
+  nginx wrote.  Measured against a server that sends
+  `-ERR 'Authorization Violation\n1970/01/01 00:00:00 [notice] 1#0: ...'`:
+  before, that second line stood in the log on its own; now the message is
+  cut to the body of the message, and anything outside printable ASCII
+  becomes a dot.
+
+- **`ci/refused.sh` is new.**  It drives a `nats-server` that wants a
+  password with the wrong one and checks that the reason is reported, that
+  the text the server sent is reported, and that no attempt is blamed on the
+  protocol; then it brings its own server, in perl, that puts a line break
+  into its error text, and checks that nothing of it becomes a log line of
+  its own and that no empty lines are left behind.  Run against v0.1.0 it
+  fails on all three counts.
+
 ## v0.1.0 (2026-12-12)
 
 First release from this repository.  The module is the NATS client from
@@ -89,20 +126,6 @@ What is changed here:
   `nats-server`, takes the server away and brings it back, and checks the
   connection, the reported server version, the fall-over, the way back
   and that no credentials go out unasked.
-
-### Known, not fixed
-
-**A refused connect is silent.**  Point the module at a server that wants
-a user and a password, or configure a wrong password, and it connects,
-gets `-ERR Authorization Violation`, is dropped, and retries every
-`reconnect` interval for as long as nginx runs without writing one line
-to the error log, not even at debug level.  The server logs an
-authentication error on every attempt, the client says nothing.
-`ngx_nats_close_connection` is never reached on that path, verified with
-a temporary trace, so the branch above does not cover it either: the
-error path for "the server turned us away" is missing rather than quiet.
-Fixing it means working through the read path, which is more than a log
-line, and it is not in this release.
 
 Not changed, though it was looked at: `ngx_nats_json.c` carries its own
 JSON parser rather than using nginx' own, which has none, so there is

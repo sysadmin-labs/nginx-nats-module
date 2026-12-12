@@ -80,6 +80,7 @@ jobs:
           # walks the module at run time -- connect, CONNECT, INFO, PING,
           # reconnect -- which is what the sanitizers are here for.
           ci/nats.sh "$HOME/nginx/sbin/nginx" 2>&1 | tee -a sanitizer.log
+          ci/refused.sh "$HOME/nginx/sbin/nginx" 2>&1 | tee -a sanitizer.log
 
       - name: No findings allowed
         # Also after a failed suite, and above all then: a worker that ASan

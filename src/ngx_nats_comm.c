@@ -243,6 +243,32 @@ ngx_nats_test_connect(ngx_connection_t *c)
  * the start but never reached the log, so a connection that was refused
  * looked exactly like one that was never answered: nothing at all.
  */
+/*
+ * Copy a text the server sent into buf, so that it can go into the error
+ * log: anything that is not printable becomes a dot, and the text is cut
+ * at bufsize.  The text arrives from the network, and it went into the
+ * log as it came, which let a NATS server put line breaks into the error
+ * log of every nginx that talked to it and write log lines of its own.
+ */
+static void
+ngx_nats_quote_text(u_char *buf, size_t bufsize, u_char *text, size_t len)
+{
+    size_t  i, n;
+
+    if (bufsize == 0) {
+        return;
+    }
+
+    n = len < bufsize - 1 ? len : bufsize - 1;
+
+    for (i = 0; i < n; i++) {
+        buf[i] = (text[i] >= 0x20 && text[i] < 0x7f) ? text[i] : (u_char) '.';
+    }
+
+    buf[n] = 0;
+}
+
+
 static const char *
 ngx_nats_reason_text(ngx_int_t reason)
 {
@@ -763,6 +789,17 @@ DONE:
 }
 
 
+/*
+ * Returns the length of the message it consumed, NGX_OK when the buffer
+ * holds only part of one, or NGX_ABORT when it has closed the connection
+ * itself and the caller must not touch it any more.  Every error path in
+ * here closes, and every one of them used to return NGX_ERROR, on which
+ * ngx_nats_read_from_nats closed a second time with BAD_PROTOCOL: a
+ * refused connect was reported correctly and then once more as
+ * "sent something that is not the NATS protocol", which is a wrong
+ * diagnosis for a wrong password, and the second call ran on a
+ * connection that was already gone.
+ */
 static ngx_int_t
 _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
 {
@@ -770,6 +807,7 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
     ngx_nats_msg_t  msg;
     ngx_str_t       bytes;
     char           *ce;
+    u_char          errtext[256];
 
     if (buf->pos == buf->end) {
         ngx_nats_buf_compact(buf);
@@ -814,7 +852,7 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
                     ngx_nats_close_connection(nc,
                         NGX_NATS_REASON_BAD_PROTOCOL, 1);
 
-                    return NGX_ERROR;
+                    return NGX_ABORT;
                 }
 
                 /* this will double the buf */
@@ -827,7 +865,7 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
                     ngx_nats_close_connection(nc,
                         NGX_NATS_REASON_NO_MEMORY, 1);
 
-                    return NGX_ERROR;
+                    return NGX_ABORT;
                 }
             }
 
@@ -849,7 +887,7 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
 
         ngx_nats_close_connection(nc, NGX_NATS_REASON_BAD_PROTOCOL, 1);
 
-        return NGX_ERROR;
+        return NGX_ABORT;
     }
 
     /* handle message */
@@ -869,10 +907,20 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
         }
 
         if (msg.bstart < msg.bend) {
+
+            /*
+             * The text the server sent, not the whole read buffer, which
+             * is what %V on bytes printed: everything the buffer still
+             * held came along, the trailing CRLF included, which is why
+             * every refused connect left a broken line in the log.
+             */
+            ngx_nats_quote_text(errtext, sizeof(errtext),
+                        bytes.data + msg.bstart, msg.bend - msg.bstart);
+
             ngx_log_error(NGX_LOG_ERR, nc->nd->log, 0,
                 "NATS at '%V' "
-                "returned%s error: %V",
-                &nc->server->url, ce, &bytes);
+                "returned%s error: %s",
+                &nc->server->url, ce, errtext);
         }
         else {
             ngx_log_error(NGX_LOG_ERR, nc->nd->log, 0,
@@ -887,7 +935,7 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
             ngx_nats_close_connection(nc,
                         NGX_NATS_REASON_CONNECT_REFUSED, 1);
 
-            return NGX_ERROR;
+            return NGX_ABORT;
         }
 
         /* TODO: what am I supposed to do about it? */
@@ -920,7 +968,7 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
 
             ngx_nats_close_connection(nc,
                         NGX_NATS_REASON_BAD_PROTOCOL, 1);
-            return NGX_ERROR;
+            return NGX_ABORT;
         }
 
         rc = ngx_nats_parse_info(nc, &bytes, &msg);
@@ -933,7 +981,7 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
 
             ngx_nats_close_connection(nc,
                         NGX_NATS_REASON_BAD_PROTOCOL, 1);
-            return NGX_ERROR;
+            return NGX_ABORT;
         }
     }
     else if (msg.type == NGX_NATS_MSG_MSG) {
@@ -949,7 +997,7 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
         ngx_nats_close_connection(nc,
                     NGX_NATS_REASON_BAD_PROTOCOL, 1);
 
-        return NGX_ERROR;
+        return NGX_ABORT;
     }
 
     return skip;
@@ -965,7 +1013,7 @@ ngx_nats_process_buffer(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
 
         rc = _nats_process_buffer_msg(nc, buf);
 
-        /* Return if rc is NGX_OK or any error */
+        /* Return if rc is NGX_OK or any error, NGX_ABORT included */
         if (rc <= 0) {
             return rc;
         }
@@ -1013,6 +1061,11 @@ ngx_nats_read_from_nats(ngx_connection_t *c)
         rbuf->end += n;
 
         rc = ngx_nats_process_buffer(nc, rbuf);
+
+        if (rc == NGX_ABORT) {
+            /* already closed, with the reason it knew */
+            return;
+        }
 
         if (rc != NGX_OK) {
             ngx_nats_close_connection(nc, NGX_NATS_REASON_BAD_PROTOCOL, 1);

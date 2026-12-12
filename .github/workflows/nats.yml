@@ -45,6 +45,9 @@ jobs:
       - name: Drive the module
         run: ci/nats.sh "$HOME/ngx/sbin/nginx"
 
+      - name: Drive a server that turns the connect down
+        run: ci/refused.sh "$HOME/ngx/sbin/nginx"
+
       - name: Build the module as a loadable object
         run: |
           . .github/versions.env
@@ -59,3 +62,5 @@ jobs:
           [ -f "$1" ] || { echo "no loadable module was built" >&2; exit 1; }
           NATS_LOAD_MODULE=$1 NATS_PORT=18460 \
             ci/nats.sh "$HOME/ngx-dyn/sbin/nginx"
+          NATS_LOAD_MODULE=$1 REFUSED_PORT=18480 \
+            ci/refused.sh "$HOME/ngx-dyn/sbin/nginx"

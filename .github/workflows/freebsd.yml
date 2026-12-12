@@ -58,6 +58,7 @@ jobs:
               TEST_NGINX_BINARY="$HOME/nginx/sbin/nginx" prove -r t/
 
             ci/nats.sh "$HOME/nginx/sbin/nginx"
+            ci/refused.sh "$HOME/nginx/sbin/nginx"
 
             # www/nginx-devel ships this module as a loadable object, so
             # that is the build the package is made of and it is built here
@@ -65,3 +66,5 @@ jobs:
             set -- "$HOME"/nginx-dyn/modules/*.so
             NATS_LOAD_MODULE=$1 NATS_PORT=18460 \
               ci/nats.sh "$HOME/nginx-dyn/sbin/nginx"
+            NATS_LOAD_MODULE=$1 REFUSED_PORT=18480 \
+              ci/refused.sh "$HOME/nginx-dyn/sbin/nginx"
