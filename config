@@ -1,0 +1,59 @@
+ngx_addon_name=ngx_nats_module
+
+NATS_SRCS="$ngx_addon_dir/src/ngx_nats.c \
+           $ngx_addon_dir/src/ngx_nats_comm.c \
+           $ngx_addon_dir/src/ngx_nats_protocol.c \
+           $ngx_addon_dir/src/ngx_nats_json.c"
+
+NATS_DEPS="$ngx_addon_dir/src/ngx_nats.h \
+           $ngx_addon_dir/src/ngx_nats_comm.h \
+           $ngx_addon_dir/src/ngx_nats_protocol.h \
+           $ngx_addon_dir/src/ngx_nats_json.h"
+
+USE_OPENSSL=YES
+
+# The module reads the local address from getifaddrs(3) to build an inbox
+# name that is unique across the hosts talking to one NATS server.  The
+# call is not in POSIX, so it is tested for rather than tied to a list of
+# platforms: without it the module still runs and leaves the address out.
+ngx_feature="getifaddrs()"
+ngx_feature_name="NGX_NATS_HAVE_GETIFADDRS"
+ngx_feature_run=no
+ngx_feature_incs="#include <sys/types.h>
+                  #include <sys/socket.h>
+                  #include <net/if.h>
+                  #include <ifaddrs.h>"
+ngx_feature_path=
+ngx_feature_libs=
+ngx_feature_test="struct ifaddrs *ifa; if (getifaddrs(&ifa) == 0) freeifaddrs(ifa)"
+. auto/feature
+
+if test -n "$ngx_module_link"; then
+    # EVENT and not CORE, although both modules carry
+    # NGX_CORE_MODULE in their type field.  ngx_module_type decides
+    # nothing but the place in objs/ngx_modules.c, and auto/modules
+    # builds that list as "$CORE_MODULES $EVENT_MODULES": a core module
+    # therefore stands before ngx_event_core_module, whose init_process
+    # is where ngx_event_process_init builds the connection pool and
+    # calls ngx_event_timer_init.  From a core module's init_process,
+    # connecting reports "worker_connections are not enough" at any
+    # configured number, and a timer set to work around that is dropped
+    # when the timer tree is initialised afterwards.  Appended to
+    # EVENT_MODULES the module lands behind the event core and behind
+    # the event method, and its init_process has both.
+    ngx_module_type=EVENT
+    ngx_module_name="ngx_nats_module ngx_nats_core_module"
+    ngx_module_incs="$ngx_addon_dir/src"
+    ngx_module_deps="$NATS_DEPS"
+    ngx_module_srcs="$NATS_SRCS"
+    ngx_module_libs=
+    ngx_module_order="ngx_nats_module ngx_nats_core_module"
+
+    . auto/module
+else
+    CORE_INCS="$CORE_INCS $ngx_addon_dir/src"
+    # see the comment above: behind the event core, not before it
+    EVENT_MODULES="$EVENT_MODULES ngx_nats_module ngx_nats_core_module"
+    CORE_SRCS="$CORE_SRCS $NATS_SRCS"
+    CORE_DEPS="$CORE_DEPS $NATS_DEPS"
+fi

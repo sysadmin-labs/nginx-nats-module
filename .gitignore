@@ -1,0 +1,18 @@
+# created by the test suite
+t/servroot/
+
+# created by ci/build.sh, ci/reload.sh and ci/nats.sh
+ci-work/
+# created by the sanitizer workflow
+sanlog/
+sanitizer.log
+sanfindings.txt
+
+# leftovers from patch(1)
+*.orig
+*.rej
+
+# editor leftovers
+*~
+*.swp
+*.swo

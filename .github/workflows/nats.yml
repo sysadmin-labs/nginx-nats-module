@@ -1,0 +1,61 @@
+name: NATS
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    # Monday morning, so a new release that breaks the module shows up
+    # here and not in somebody's build
+    - cron: '41 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  nats:
+    name: against a real nats-server
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # t/ checks the directives and the configuration errors.  Here the
+    # module is driven against a real server, for what a suite cannot do:
+    # take the server away in the middle of a run and bring it back.
+    # Checked are the connection itself, the version the module reports,
+    # the fall-over to the second entry of the list, the way back to the
+    # first one, and that a CONNECT without a configured user carries no
+    # credentials.
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/setup
+        with:
+          test-nginx: 'false'
+
+      - name: Fetch the pinned nats-server
+        run: |
+          echo "NATS_SERVER=$(ci/get-nats-server.sh)" >> "$GITHUB_ENV"
+
+      - name: Build the server
+        run: |
+          . .github/versions.env
+          ci/build.sh "$NGINX_VERSION" "$HOME/ngx"
+
+      - name: Drive the module
+        run: ci/nats.sh "$HOME/ngx/sbin/nginx"
+
+      - name: Build the module as a loadable object
+        run: |
+          . .github/versions.env
+          ci/build.sh "$NGINX_VERSION" "$HOME/ngx-dyn" dynamic
+
+      - name: Drive the loaded module
+        run: |
+          # One object, but matched by pattern: the module registers two
+          # names, and which of them nginx uses for the file is its
+          # business, not this workflow's.
+          set -- "$HOME"/ngx-dyn/modules/*.so
+          [ -f "$1" ] || { echo "no loadable module was built" >&2; exit 1; }
+          NATS_LOAD_MODULE=$1 NATS_PORT=18460 \
+            ci/nats.sh "$HOME/ngx-dyn/sbin/nginx"
