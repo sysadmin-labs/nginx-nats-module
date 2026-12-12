@@ -59,14 +59,21 @@ What is changed here:
   from red to green over eight reloads in a row, static and loadable
   build alike.
 
-- **Two pools no longer leak.**  The configuration pool was created with
-  `ngx_create_pool` and never destroyed, which valgrind reports as 4 KB
-  definitely lost and which repeats per cycle on a server that gets
-  reloaded; the line the author had commented out right above it,
-  `nccf->pool = cycle->pool`, is what it is now, and everything allocated
-  from it belongs to that cycle anyway.  The connection pool stays a pool
-  of its own, because `ngx_reset_pool` is called on it between
-  connections, and is now hung on the cycle with a cleanup handler.
+- **Nothing leaks per cycle any more.**  Valgrind found three blocks:
+  the configuration pool, created with `ngx_create_pool` and never
+  destroyed, and the two 4 KB buffers, whose data blocks come from
+  `ngx_alloc` and whose `ngx_nats_buf_free_buf` nobody ever called.  On a
+  server that gets reloaded all three repeat per cycle.  The
+  configuration pool is the cycle's own pool now, which is what the line
+  the author had commented out right above it said; the buffers hang on
+  the pool their header lives in; the connection pool keeps a pool of its
+  own, because `ngx_reset_pool` is called on it between connections, and
+  hangs on the cycle as well.
+
+  A cleanup handler for the configuration pool was the first attempt and
+  crashed the master on the sixth reload, which is why that one is the
+  cycle's pool instead.  `ci/reload.sh` catches both the leak and the
+  crash.
 
 - **A random-number test harness is gone.**  158 lines reachable only
   through `getenv("APCERA_ROUTER_TEST_RANDOM")`, writing measurements to

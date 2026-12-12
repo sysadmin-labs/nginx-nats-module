@@ -52,10 +52,26 @@ ngx_nats_data_t *ngx_nats_data = NULL;
  * Implementations.
  *--------------------------------------------------------------------------*/
 
+/*
+ * The data block does not come from the pool, so it has to be released
+ * by hand.  ngx_nats_buf_free_buf existed from the start and nobody ever
+ * called it: valgrind reported both buffers, 4 KB each, as definitely
+ * lost.  Hung on the pool the buffer header lives in, and reading
+ * buf->buf at cleanup time rather than now, because ngx_nats_buf_ensure
+ * reallocates the block.
+ */
+static void
+ngx_nats_buf_cleanup(void *data)
+{
+    ngx_nats_buf_free_buf((ngx_nats_buf_t *) data);
+}
+
+
 ngx_nats_buf_t *
 ngx_nats_buf_create(ngx_pool_t *pool, size_t size)
 {
-    ngx_nats_buf_t *buf;
+    ngx_nats_buf_t      *buf;
+    ngx_pool_cleanup_t  *cln;
 
     buf = ngx_pcalloc(pool, sizeof(ngx_nats_buf_t));
     if (buf == NULL) {
@@ -70,6 +86,15 @@ ngx_nats_buf_create(ngx_pool_t *pool, size_t size)
     }
 
     buf->cap = size;
+
+    cln = ngx_pool_cleanup_add(pool, 0);
+    if (cln == NULL) {
+        ngx_free(buf->buf);
+        return NULL;
+    }
+
+    cln->handler = ngx_nats_buf_cleanup;
+    cln->data    = buf;
 
     return buf;
 }
