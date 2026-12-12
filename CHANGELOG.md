@@ -59,6 +59,15 @@ What is changed here:
   from red to green over eight reloads in a row, static and loadable
   build alike.
 
+- **Two pools no longer leak.**  The configuration pool was created with
+  `ngx_create_pool` and never destroyed, which valgrind reports as 4 KB
+  definitely lost and which repeats per cycle on a server that gets
+  reloaded; the line the author had commented out right above it,
+  `nccf->pool = cycle->pool`, is what it is now, and everything allocated
+  from it belongs to that cycle anyway.  The connection pool stays a pool
+  of its own, because `ngx_reset_pool` is called on it between
+  connections, and is now hung on the cycle with a cleanup handler.
+
 - **A random-number test harness is gone.**  158 lines reachable only
   through `getenv("APCERA_ROUTER_TEST_RANDOM")`, writing measurements to
   stderr from inside an nginx worker.  The generator itself stays, the

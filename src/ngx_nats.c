@@ -343,6 +343,39 @@ ngx_nats_block(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
  *
  *=========================================================================*/
 
+/*
+ * Hang a pool on the cycle's own pool, so that it goes away with the
+ * cycle.  Needed for the connection pool, which has to be a pool of its
+ * own because ngx_reset_pool is called on it between connections, and
+ * which was never destroyed.  The configuration pool is the cycle's own
+ * pool now, see ngx_nats_core_create_conf: hanging a cleanup on a pool
+ * for a pool that the same cycle reaches through its configuration
+ * crashed the master on the sixth reload.
+ */
+static void
+ngx_nats_destroy_pool(void *data)
+{
+    ngx_destroy_pool((ngx_pool_t *) data);
+}
+
+
+static ngx_int_t
+ngx_nats_pool_owned_by_cycle(ngx_cycle_t *cycle, ngx_pool_t *pool)
+{
+    ngx_pool_cleanup_t  *cln;
+
+    cln = ngx_pool_cleanup_add(cycle->pool, 0);
+    if (cln == NULL) {
+        return NGX_ERROR;
+    }
+
+    cln->handler = ngx_nats_destroy_pool;
+    cln->data    = pool;
+
+    return NGX_OK;
+}
+
+
 static void *
 ngx_nats_core_create_conf(ngx_cycle_t *cycle)
 {
@@ -354,11 +387,15 @@ ngx_nats_core_create_conf(ngx_cycle_t *cycle)
     }
 
     nccf->name = &ngx_nats_core_conf_name;
-    /*nccf->pool = cycle->pool;*/
-    nccf->pool = ngx_create_pool((4 * 1024), cycle->log);
-    if (nccf->pool == NULL) {
-        return NULL;
-    }
+
+    /*
+     * The cycle's own pool, which is what the line that stood commented
+     * out here said.  A pool of its own was created instead and never
+     * destroyed, which valgrind reported as 4 KB definitely lost and
+     * which repeats per cycle on a server that gets reloaded.  Everything
+     * allocated from it belongs to this cycle anyway.
+     */
+    nccf->pool = cycle->pool;
     nccf->log  = cycle->log;
 
     nccf->reconnect_interval = NGX_CONF_UNSET_MSEC;
@@ -429,6 +466,11 @@ ngx_nats_core_init_module(ngx_cycle_t *cycle)
         return NGX_ERROR;
     }
     nd->nc_pool->log = log;
+
+    if (ngx_nats_pool_owned_by_cycle(cycle, nd->nc_pool) != NGX_OK) {
+        ngx_destroy_pool(nd->nc_pool);
+        return NGX_ERROR;
+    }
 
     /*
      * buffers are reused because we only have one NATS
