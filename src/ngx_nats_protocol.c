@@ -80,14 +80,29 @@ ngx_nats_protocol_msg_name(ngx_int_t type)
 static ngx_int_t
 _nats_atoi(u_char *s, size_t n, ngx_int_t *result)
 {
-    ngx_int_t  value;
+    ngx_int_t  value, cutoff, cutlim;
 
-    if (n == 0) {
+    /*
+     * The digits come off the wire, so a long enough run of them used to
+     * wrap the accumulator and hand back a negative length.  That length
+     * is then added to an offset and compared against the buffer, and a
+     * wrapped sum passes the check and reads outside the buffer.  Guard
+     * the multiplication the way ngx_atoi() does.
+     */
+
+    if (n == 0 || n > NGX_INT_T_LEN) {
         return NGX_ERROR;
     }
 
+    cutoff = NGX_MAX_INT_T_VALUE / 10;
+    cutlim = NGX_MAX_INT_T_VALUE % 10;
+
     for (value = 0; n--; s++) {
         if (*s < '0' || *s > '9') {
+            return NGX_ERROR;
+        }
+
+        if (value >= cutoff && (value > cutoff || *s - '0' > cutlim)) {
             return NGX_ERROR;
         }
 
