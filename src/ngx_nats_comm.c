@@ -46,6 +46,15 @@ static void ngx_nats_free_peer(ngx_peer_connection_t *pc,
 
 static ngx_int_t ngx_nats_conn_err_reported = 0;
 
+/*
+ * The reason of the last connection close that was written to the log.
+ * A server that refuses every attempt is retried for as long as nginx
+ * runs, and without this the same two lines went into the log every
+ * reconnect interval, around 86000 of them a day.  Each new reason is
+ * reported once, and a connection that comes up resets it.
+ */
+static ngx_int_t ngx_nats_last_close_reason = -1;
+
 ngx_nats_data_t *ngx_nats_data = NULL;
 
 /*---------------------------------------------------------------------------
@@ -356,9 +365,15 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
          * for as long as it ran without writing a single line, while the
          * server logged an authentication error on every attempt.
          */
-        ngx_log_error(NGX_LOG_ERR, nc->nd->log, 0,
-            "NATS at '%V' %s",
-            &nc->server->url, ngx_nats_reason_text(reason));
+        if (reason != ngx_nats_last_close_reason) {
+
+            ngx_nats_last_close_reason = reason;
+
+            ngx_log_error(NGX_LOG_ERR, nc->nd->log, 0,
+                "NATS at '%V' %s, will keep trying every %d milliseconds",
+                &nc->server->url, ngx_nats_reason_text(reason),
+                (int) nd->nccf->reconnect_interval);
+        }
     }
 
     nd->cd.subs.nelts = 0;      /* remove all subscriptions */
@@ -547,8 +562,22 @@ ngx_nats_connection_ready(ngx_nats_connection_t *nc)
     ngx_log_t          *log = nd->log;
     ngx_nats_client_t **pclient;
     ngx_int_t           i, n;
+    u_char              vertext[64];
 
     ngx_nats_conn_err_reported = 0;
+    ngx_nats_last_close_reason = -1;
+
+    /*
+     * The version string is whatever the server put into its INFO, so it
+     * needs the same filter as the error text: unfiltered it could write
+     * a log line of its own.  And INFO carries no mandatory field, so a
+     * server that sends none at all leaves the pointer NULL, which %V
+     * dereferences.
+     */
+
+    ngx_nats_quote_text(vertext, sizeof(vertext),
+        nc->srv_version != NULL ? nc->srv_version->data : (u_char *) "",
+        nc->srv_version != NULL ? nc->srv_version->len : 0);
 
     /* force logging this regardless of log level */
 
@@ -556,9 +585,8 @@ ngx_nats_connection_ready(ngx_nats_connection_t *nc)
     log->log_level = NGX_LOG_INFO;
 
     ngx_log_error(NGX_LOG_INFO, nd->log, 0,
-        "connected to NATS at '%V': version='%V'",
-        &nc->server->url,
-        nc->srv_version);
+        "connected to NATS at '%V': version='%s'",
+        &nc->server->url, vertext);
 
     log->log_level = n;     /* restore log level */
 
