@@ -1582,10 +1582,10 @@ ngx_nats_check_subject(ngx_str_t *subject)
  * "not connected": the buffer drains as the server reads.
  *
  * The last NGX_NATS_CONTROL_ROOM bytes are not given to callers.  The
- * PONG that answers the server's PING goes into the same buffer, and with
- * callers allowed up to the last byte a full buffer turned it into a crit
- * line, "attempt to increase NATS buffer size", and a PING the server
- * never got an answer to.
+ * PONG that answers the server's PING goes into the same buffer, and so
+ * does the module's own PING; with callers allowed up to the last byte a
+ * full buffer turned either into a crit line, "attempt to increase NATS
+ * buffer size", and a keepalive that was never sent.
  */
 
 #define NGX_NATS_CONTROL_ROOM   1024

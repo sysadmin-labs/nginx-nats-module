@@ -9,7 +9,7 @@
  *     nats_test pub;        ?subject=&data= or &size=, optional &reply=
  *     nats_test sub;        ?subject=, optional &max= and &keep=0
  *     nats_test unsub;      ?subject= or ?sid=
- *     nats_test flood;      ?subject=&size=&count=
+ *     nats_test flood;      ?subject=&size=&count=, and what is left
  *     nats_test state;
  *     nats_test received;   optional ?subject=
  *     nats_test buffer;     grows a buffer that is partly sent
@@ -496,11 +496,13 @@ ngx_http_nats_test_pub(ngx_http_request_t *r)
 static ngx_int_t
 ngx_http_nats_test_flood(ngx_http_request_t *r)
 {
-    ngx_str_t    subject;
-    ngx_int_t    size, count, i, rc;
-    u_char      *data;
-    ngx_buf_t   *b;
-    ngx_chain_t  out;
+    ngx_str_t        subject;
+    ngx_int_t        size, count, i, rc;
+    size_t           left;
+    u_char          *data;
+    ngx_buf_t       *b;
+    ngx_chain_t      out;
+    ngx_nats_buf_t  *wbuf;
 
     if (ngx_http_nats_test_arg(r, "subject", &subject) != NGX_OK) {
         return NGX_HTTP_BAD_REQUEST;
@@ -534,12 +536,24 @@ ngx_http_nats_test_flood(ngx_http_request_t *r)
         }
     }
 
-    b = ngx_create_temp_buf(r->pool, 64);
+    /*
+     * What the write buffer can still take, read in the same call: from
+     * the next one on, the kernel may have taken a few more bytes.
+     */
+    left = 0;
+
+    if (ngx_nats_data != NULL && ngx_nats_data->nc_write_buf != NULL) {
+        wbuf = ngx_nats_data->nc_write_buf;
+        left = NGX_NATS_MAX_MESSAGE_SIZE - (wbuf->end - wbuf->pos);
+    }
+
+    b = ngx_create_temp_buf(r->pool, 64 + NGX_SIZE_T_LEN);
     if (b == NULL) {
         return NGX_HTTP_INTERNAL_SERVER_ERROR;
     }
 
-    b->last = ngx_snprintf(b->last, 64, "sent=%i rc=%i\n", i, rc);
+    b->last = ngx_snprintf(b->last, 64 + NGX_SIZE_T_LEN,
+                           "sent=%i rc=%i left=%uz\n", i, rc, left);
     b->last_buf = 1;
     b->last_in_chain = 1;
 

@@ -146,7 +146,7 @@ nothing of it is written.
 | `NGX_OK` | queued; from `ngx_nats_subscribe()` the identifier instead, a number above 0 |
 | `NGX_ERROR` | no connection is ready, the connection ended while the message was sent, or memory ran out |
 | `NGX_DECLINED` | refused: a subject or reply subject that is empty, longer than 512 bytes or holds a space or a control character; a payload over the `max_payload` the server announced; an identifier `ngx_nats_unsubscribe()` does not know |
-| `NGX_BUSY` | the write buffer would grow past its limit, 256 MB less 1 KB kept for the PONG that answers the server; try again once the server has read |
+| `NGX_BUSY` | the write buffer would grow past its limit, 256 MB less 1 KB kept for the keepalive, PING and PONG; try again once the server has read |
 | `NGX_ABORT` | there is no `nats` block |
 
 ### Delivery

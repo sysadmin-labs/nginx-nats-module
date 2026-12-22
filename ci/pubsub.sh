@@ -477,12 +477,22 @@ if [ "$flood" = 1 ]; then
 	# the wire, so that a SUB line of some length cannot fit either.
 	out=$(api "/flood?subject=x&size=0&count=100000")
 	expect_rc "the empty publish that did not fit" "$BUSY" "$(value_of rc "$out")"
+	# Read in the same call as the refusal: a caller cannot take the
+	# last 1 KB, which is kept for the PING and the PONG.
+	left=$(value_of left "$out")
+	if [ "${left:-0}" -ge 1024 ]; then
+		echo "  $left bytes left for the keepalive"
+	else
+		note "only ${left:-0} bytes left in the full buffer, not the 1024 kept for the keepalive"
+	fi
 	expect_rc "subscribe with the buffer full" "$BUSY" \
 		"$(value_of sid "$(api "/sub?subject=t.$(printf '%0100d' 0)")")"
-	# The module's own PING goes into the same buffer, every 200 ms here.
-	# The verdict comes from the error log below, so this wait decides how
-	# many PINGs meet the full buffer, not whether a module that leaves
-	# them room passes.
+	# The module's own PING goes into the same buffer, every 200 ms here,
+	# and has to fit; the error log below says whether it did.  The kernel
+	# takes a few bytes on each flush, so that alone would let a module
+	# without the room pass now and then: the count of what is left above
+	# is the check that decides.  This wait only lets PINGs meet the full
+	# buffer.
 	sleep 1
 	kill -CONT "$(cat "$WORK/nats1.pid")"
 	# The buffer drains once the server reads again; until then a

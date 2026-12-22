@@ -53,12 +53,15 @@
   the buffer past its limit of 256 MB gets `NGX_BUSY`, which says "later",
   where it used to get the `NGX_ERROR` that also means "not connected", and
   a crit line in the log.  The last kilobyte of the limit is kept for the
-  `PONG` that answers the server's `PING`: with callers allowed up to the
-  last byte, one met a full buffer, logged "attempt to increase NATS buffer
-  size to more than maximum" and was never sent.  Measured by stopping
-  the server and publishing 60000 bytes at a time: about 4500 messages
-  are taken, the next one gets `NGX_BUSY`, and once the server reads
-  again the message published after them arrives.
+  keepalive, the `PONG` that answers the server's `PING` and the module's
+  own `PING`: with callers allowed up to the last byte, one met a full
+  buffer, logged "attempt to increase NATS buffer size to more than
+  maximum" and was never sent.  Measured by stopping the server and
+  publishing 60000 bytes at a time: about 4500 messages are taken, the
+  next one gets `NGX_BUSY`, and once the server reads again the message
+  published after them arrives.  Filled up with empty messages, the
+  buffer has 1031 bytes left, read in the same call; without the room it
+  had 10.
 
 - **The write buffer keeps its pending bytes when it grows.**
   `ngx_nats_buf_ensure` copied what was pending to the start of the larger
