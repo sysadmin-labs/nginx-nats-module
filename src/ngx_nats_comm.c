@@ -434,14 +434,17 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
 static void
 ngx_nats_ping_handler(ngx_event_t *ev)
 {
-    // ngx_nats_ping_handler is invoked only by the timer, OR on when nginx
-    // does ngx_event_cancel_timers, e.g. when processing SIGHUP. We only want
-    // it to act when invoked normally, from a timer
-    if (!ev->timer_set) {
-        return;
-    }
-
     ngx_nats_connection_t *nc = ev->data;
+
+    /*
+     * This returned at once unless ev->timer_set was on, to keep out of
+     * ngx_event_cancel_timers, which the old comment said called it on
+     * SIGHUP.  None of the releases built here has that function any
+     * more.  And when a timer expires, ngx_event_expire_timers clears
+     * timer_set before it calls the handler, so the check held every
+     * time: the PING that goes out with CONNECT was the only one ever
+     * sent, whatever "ping" said.
+     */
 
     ngx_nats_add_message(nc, "PING\r\n", 6);
     ngx_nats_flush(nc);

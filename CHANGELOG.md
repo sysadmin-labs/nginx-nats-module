@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- **The `ping` directive is obeyed.**  The ping handler returned at once
+  unless the timer was still marked as set, a guard against a shutdown
+  path nginx no longer has; but nginx clears that mark before it calls a
+  timer's handler, so the guard always held.  The `PING` sent with
+  `CONNECT` was the only one: measured with `ping 200ms`, the server
+  logged one in three seconds.  Now one goes out every interval, and it
+  uses the room kept free for the `PONG`.
+
 - **A message goes into the write buffer whole or not at all.**
   `ngx_nats_publish` added the header, the payload and the closing CR LF
   one after the other and returned at the first that did not fit.  The

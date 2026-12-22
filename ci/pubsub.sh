@@ -105,6 +105,9 @@ CONF
 }
 nats_conf 1 "$N1" "$M1"
 nats_conf 2 "$N2" "$M2"
+# The second server logs every protocol line, so that the PINGs the module
+# sends can be counted there.  Not the first: it takes the flood below.
+echo "trace: true" >> "$WORK/conf/nats2.conf"
 
 start_nats() {
 	"$NATS" -c "$WORK/conf/nats$1.conf" &
@@ -158,7 +161,7 @@ nats {
     server 127.0.0.1:$N1;
     server 127.0.0.1:$N2;
     reconnect 200ms;
-    ping 5s;
+    ping 200ms;
 }
 
 http {
@@ -457,6 +460,11 @@ if [ "$flood" = 1 ]; then
 	expect_rc "the empty publish that did not fit" "$BUSY" "$(value_of rc "$out")"
 	expect_rc "subscribe with the buffer full" "$BUSY" \
 		"$(value_of sid "$(api "/sub?subject=t.$(printf '%0100d' 0)")")"
+	# The module's own PING goes into the same buffer, every 200 ms here.
+	# The verdict comes from the error log below, so this wait decides how
+	# many PINGs meet the full buffer, not whether a module that leaves
+	# them room passes.
+	sleep 1
 	kill -CONT "$(cat "$WORK/nats1.pid")"
 	# The buffer drains once the server reads again; until then a
 	# publish may be refused the same way, which is the point.
@@ -474,13 +482,10 @@ if [ "$flood" = 1 ]; then
 		note "the message behind the full buffer never arrived"
 	fi
 	expect_rc "disconnects so far" 0 "$(disconnects)"
-	# The server sends its first PING about two seconds after connect,
-	# and whether that lands while the buffer is full is a matter of
-	# timing: this can catch a PONG left no room, it cannot prove room.
 	if grep -q 'attempt to increase NATS buffer size' "$LOG"; then
-		note "a PONG found no room in the full buffer"
+		note "a PING or PONG found no room in the full buffer"
 	else
-		echo "  no PONG was refused"
+		echo "  the keepalive still had room"
 	fi
 fi
 
@@ -506,6 +511,23 @@ await_received t.in "$TOK-10" ||
 expect_rc "publish" 0 "$(value_of rc "$(api "/pub?subject=t.out&data=$TOK-11")")"
 await_file "$WORK/ext2.txt" "^t\.out - $TOK-11\$" ||
 	note "the payload never reached the subscriber on the second server"
+
+echo "--- the module sends a PING at the configured interval ---"
+# One PING goes out with CONNECT; every further one is the ping timer's,
+# at 200 ms here.
+n=0
+pings=0
+while [ $n -lt $TICKS ]; do
+	pings=$(grep -c '"c-nginx" - <<- \[PING\]' "$WORK/logs/nats2.log" || true)
+	[ "${pings:-0}" -ge 4 ] && break
+	n=$((n + 1))
+	tick
+done
+if [ "${pings:-0}" -ge 4 ]; then
+	echo "  $pings so far on the second server"
+else
+	note "only ${pings:-0} PING in $((TICKS / 10)) s on the second server, at ping 200ms"
+fi
 
 echo "--- an identifier from the previous connection is no one else's ---"
 # t.old was not made again, and its identifier was the first one.  Handed
