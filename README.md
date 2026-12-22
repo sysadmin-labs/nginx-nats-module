@@ -37,7 +37,7 @@ It carries no request handler and no variable.  Configured alone it opens
 the connection and nothing else happens.  It is useful only together with a
 second module that calls the interface described under
 [Interface](#interface), and such a module is built into the same nginx
-binary.
+binary or loaded after this one.
 
 ## Synopsis
 
@@ -127,6 +127,56 @@ lets it publish and subscribe:
 
 `ngx_nats_json.h` carries a JSON parser for message bodies, with
 `ngx_nats_json_parse()` as its entry point.
+
+Everything happens inside a worker process: each worker holds a
+connection of its own, and a subscription made in each worker receives
+each message once per worker.  A client registers from its
+`init_process`, which runs after this module's own as long as the client
+comes after it in the module list: built in, every HTTP module does;
+loaded, its `load_module` line has to follow the one for this module.
+
+### Return values
+
+`ngx_nats_publish()`, `ngx_nats_subscribe()` and `ngx_nats_unsubscribe()`
+answer with one of these.  Whatever they refuse, they refuse whole:
+nothing of it is written.
+
+| Value | Meaning |
+|---|---|
+| `NGX_OK` | queued; from `ngx_nats_subscribe()` the identifier instead, a number above 0 |
+| `NGX_ERROR` | no connection is ready, or memory ran out |
+| `NGX_DECLINED` | refused: a subject or reply subject that is empty, longer than 512 bytes or holds a space or a control character; a payload over the `max_payload` the server announced; an identifier `ngx_nats_unsubscribe()` does not know |
+| `NGX_BUSY` | the write buffer would grow past its limit, 256 MB less 1 KB kept for the PONG that answers the server; try again once the server has read |
+| `NGX_ABORT` | there is no `nats` block |
+
+### Delivery
+
+What the module promises about a message, and what it does not:
+
+- `NGX_OK` from `ngx_nats_publish()` means the message is complete in the
+  module's write buffer or already handed to the socket.  It does not
+  mean that the server got it, and core NATS does not confirm a publish.
+- Whatever is still in the write buffer when the connection ends is
+  thrown away, not sent on the next connection.  A message arrives at
+  most once, it can be lost, and nothing here makes it exactly once.
+- While no connection is ready a publish returns `NGX_ERROR` and keeps
+  nothing for later.
+- The server hands a message to the subscriptions it holds at that
+  moment.  A message nobody subscribed to, or published while the
+  subscriber was between two connections, is gone.
+- Every subscription ends with its connection.  The module calls
+  `disconnected`, later `connected` on the next connection, and a client
+  that wants its subscriptions back makes them again from `connected`.
+- An identifier from `ngx_nats_subscribe()` is valid until
+  `disconnected`.  Identifiers are not used twice in a worker, so an old
+  one is answered with `NGX_DECLINED` and never ends a newer subscription.
+- With `max` above 0 a subscription ends by itself after that many
+  messages, in the module and on the server.
+- The message a handler gets, subject and data, lives for the call only;
+  what is needed later has to be copied.
+- `NGX_BUSY` is back pressure and not an error of the connection: the
+  buffer drains as the server reads, and a later publish can succeed.
+  The limit is fixed.
 
 The address the module puts into an inbox name is read from
 `getifaddrs(3)`, which `config` tests for.  Where the call is missing the

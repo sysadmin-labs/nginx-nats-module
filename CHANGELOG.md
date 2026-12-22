@@ -1,5 +1,64 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **A message goes into the write buffer whole or not at all.**
+  `ngx_nats_publish` added the header, the payload and the closing CR LF
+  one after the other and returned at the first that did not fit.  The
+  header stayed behind, the server read the next message as the rest of
+  the payload, and nothing after it arrived.  The room for the whole
+  message is now reserved before a byte of it is written, and so it is for
+  `SUB` and `UNSUB`: subscribe used to register the subscription before
+  its line was written, unsubscribe to drop it before its `UNSUB` was.
+
+- **A full write buffer is reported as such.**  A message that would take
+  the buffer past its limit of 256 MB gets `NGX_BUSY`, which says "later",
+  where it used to get the `NGX_ERROR` that also means "not connected", and
+  a crit line in the log.  The last kilobyte of the limit is kept for the
+  `PONG` that answers the server's `PING`: with callers allowed up to the
+  last byte, one met a full buffer, logged "attempt to increase NATS buffer
+  size to more than maximum" and was never sent.  Measured by stopping
+  the server and publishing 60000 bytes at a time: about 4500 messages
+  are taken, the next one gets `NGX_BUSY`, and once the server reads
+  again the message published after them arrives.
+
+- **The write buffer keeps its pending bytes when it grows.**
+  `ngx_nats_buf_ensure` copied what was pending to the start of the larger
+  block and left `pos` and `end` where they were.  On the read side `pos`
+  is always 0 there, so nothing showed; the write buffer has `pos` above 0
+  after a partial send, and grown in that state it sent the tail of its
+  data followed by memory nobody wrote.  Valgrind reported it as
+  uninitialised bytes passed to `send()` while the server was not reading.
+
+- **A subject cannot carry a protocol line of its own.**  A subject or
+  reply subject went onto the line as it was.  With a CR LF in it, a
+  publish to `t.forged 2\r\nhi\r\nPUB t.out` delivered `hi` on
+  `t.forged`, a message the caller never published, and a space turned a
+  subject into a subject and a reply subject, or a subscription into a
+  queue subscription.  An empty subject, or one with a space or a control
+  character, is refused with `NGX_DECLINED`.
+
+- **Subscribe refuses a subject over 512 bytes**, as publish always did.
+  `ngx_snprintf` cut the `SUB` line at the size of its buffer, CR LF
+  included, and the server read the next message as part of it.
+
+- **A payload over the server's `max_payload` is refused** with
+  `NGX_DECLINED` instead of sent.  The server answers one with `-ERR` and
+  closes the connection, which took every subscription with it.
+
+- **An empty payload goes out empty.**  `ngx_nats_add_message` takes a
+  size of 0 to mean "up to the NUL", so publishing 0 bytes put
+  `strlen(data)` bytes on the wire behind a header that announced none.
+
+- **A subscription identifier is not used twice.**  The counter went back
+  to 0 with every connection, so the first subscription on the next one
+  got the identifier of the first one on the last.  A caller unsubscribing
+  an identifier from before the reconnect ended a subscription it had never
+  made; now the identifier is unknown and unsubscribe returns
+  `NGX_DECLINED`.
+
 ## v0.1.1 (2026-12-12)
 
 - **A refused connect is reported once, and with the right reason.**  Every

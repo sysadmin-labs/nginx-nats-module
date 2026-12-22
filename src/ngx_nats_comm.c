@@ -198,8 +198,20 @@ ngx_nats_buf_ensure(ngx_nats_buf_t *buf, size_t size, ngx_int_t compact)
 
     ngx_free(buf->buf);
 
+    /*
+     * The pending bytes now start the new block, so pos and end have to
+     * move with them.  They stayed where they were, which is harmless
+     * while pos is 0, as it always is on the read side.  The write
+     * buffer has pos above 0 after a partial send, and grown in that
+     * state it sent what lay at the old offsets of the new block: the
+     * tail of the pending bytes followed by memory nobody wrote, which
+     * valgrind reported as uninitialised bytes handed to send().
+     */
+
     buf->buf = bnew;
     buf->cap = ns;
+    buf->pos = 0;
+    buf->end = n;
 
     return NGX_OK;
 }
@@ -376,8 +388,16 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
         }
     }
 
-    nd->cd.subs.nelts = 0;      /* remove all subscriptions */
-    nd->cd.next_id = 0;
+    /*
+     * Every subscription ends with the connection.  The identifiers do
+     * not start over, though: next_id went back to 0 here, so the first
+     * subscription on the next connection got the identifier the first
+     * one on this connection had, and a caller still holding that one
+     * ended a subscription it had never made.  Unique for the life of
+     * the worker, an old identifier is just unknown, and unsubscribe
+     * says so.
+     */
+    nd->cd.subs.nelts = 0;
 
     nd->nc = NULL;
 
@@ -1453,6 +1473,73 @@ ngx_nats_exit(ngx_nats_core_conf_t *nccf)
  * Client functions.
  *--------------------------------------------------------------------------*/
 
+/*
+ * A subject goes onto the protocol line as it is, so it must not hold
+ * what ends a field or the line.  A space made "PUB a b 5" a message to
+ * "a" with "b" to reply to, and "SUB a b 1" a queue subscription; a CR LF
+ * ended the line and let whatever followed be a protocol message of its
+ * own, a PUB to any subject included.  Whatever a consumer takes from a
+ * request and hands on as a subject could do that.
+ */
+static ngx_int_t
+ngx_nats_check_subject(ngx_str_t *subject)
+{
+    size_t  i;
+
+    if (subject->len == 0) {
+        return NGX_DECLINED;
+    }
+
+    for (i = 0; i < subject->len; i++) {
+        if (subject->data[i] <= ' ' || subject->data[i] == 0x7f) {
+            return NGX_DECLINED;
+        }
+    }
+
+    return NGX_OK;
+}
+
+
+/*
+ * Make room for one whole protocol message in the write buffer before
+ * any of it is written, so that a message either goes in complete or not
+ * at all.  Publish used to add the header, then the payload, then the
+ * CR LF, each on its own: when the payload did not fit, the header stayed
+ * behind, and the next message was read by the server as the rest of
+ * that payload.  The stream was broken from there on.
+ *
+ * The buffer holds what the socket did not take yet.  Its limit is
+ * NGX_NATS_MAX_MESSAGE_SIZE, and a message that would take it past that
+ * is refused with NGX_BUSY, which tells the caller "later" rather than
+ * "not connected": the buffer drains as the server reads.
+ *
+ * The last NGX_NATS_CONTROL_ROOM bytes are not given to callers.  The
+ * PONG that answers the server's PING goes into the same buffer, and with
+ * callers allowed up to the last byte a full buffer turned it into a crit
+ * line, "attempt to increase NATS buffer size", and a PING the server
+ * never got an answer to.
+ */
+
+#define NGX_NATS_CONTROL_ROOM   1024
+#define NGX_NATS_CALLER_LIMIT   (NGX_NATS_MAX_MESSAGE_SIZE - NGX_NATS_CONTROL_ROOM)
+
+static ngx_int_t
+ngx_nats_reserve(ngx_nats_connection_t *nc, size_t size)
+{
+    ngx_nats_buf_t  *buf = nc->write_buf;
+    size_t           pending;
+
+    pending = buf->end - buf->pos;
+
+    if (size > NGX_NATS_CALLER_LIMIT
+        || pending > NGX_NATS_CALLER_LIMIT - size)
+    {
+        return NGX_BUSY;
+    }
+
+    return ngx_nats_buf_ensure(buf, size, 1);
+}
+
 ngx_int_t
 ngx_nats_add_client(ngx_nats_client_t *client)
 {
@@ -1515,6 +1602,25 @@ ngx_nats_publish(ngx_nats_client_t *client, ngx_str_t *subject,
         return NGX_ERROR;
     }
 
+    if (replyto != NULL && replyto->len == 0) {
+        replyto = NULL;
+    }
+
+    if (ngx_nats_check_subject(subject) != NGX_OK
+        || (replyto != NULL && ngx_nats_check_subject(replyto) != NGX_OK))
+    {
+        return NGX_DECLINED;
+    }
+
+    /*
+     * A payload over what the server announced in INFO is answered with
+     * -ERR 'Maximum Payload Violation' and a closed connection, which
+     * took every subscription with it for the sake of one message.
+     */
+    if (nc->srv_max_payload > 0 && len > (ngx_uint_t) nc->srv_max_payload) {
+        return NGX_DECLINED;
+    }
+
     if (replyto != NULL) {
         if (subject->len + replyto->len > 512) {
             return NGX_DECLINED;
@@ -1531,20 +1637,26 @@ ngx_nats_publish(ngx_nats_client_t *client, ngx_str_t *subject,
                 subject, len);
     }
 
-    rc = ngx_nats_add_message(nc, (char*)header, (p - header));
+    rc = ngx_nats_reserve(nc, (p - header) + (size_t) len + 2);
     if (rc != NGX_OK) {
         return rc;
     }
 
-    rc = ngx_nats_add_message(nc, (char *)data, (size_t)len);
-    if (rc != NGX_OK) {
-        return rc;
+    /*
+     * With the room reserved, none of these can fail.  The payload only
+     * when there is one: ngx_nats_add_message takes a size of 0 to mean
+     * "up to the NUL", so an empty payload put strlen(data) bytes on the
+     * wire behind a header that announced none, read from memory the
+     * caller never offered.
+     */
+
+    ngx_nats_add_message(nc, (char *) header, (p - header));
+
+    if (len > 0) {
+        ngx_nats_add_message(nc, (char *) data, (size_t) len);
     }
 
-    rc = ngx_nats_add_message(nc, "\r\n", 2);
-    if (rc != NGX_OK) {
-        return rc;
-    }
+    ngx_nats_add_message(nc, "\r\n", 2);
 
     ngx_nats_flush(nd->nc);
 
@@ -1561,7 +1673,7 @@ ngx_nats_subscribe(ngx_nats_client_t *client, ngx_str_t *subject,
     ngx_nats_connection_t      *nc;
     ngx_nats_client_data_t     *cd;
     ngx_nats_subscription_t    *sub;
-    u_char                      header[512+64];   /* TODO: !! */
+    u_char                      header[512+128];  /* SUB and UNSUB */
     u_char                     *p;
     ngx_int_t                   sid, rc;
 
@@ -1579,13 +1691,45 @@ ngx_nats_subscribe(ngx_nats_client_t *client, ngx_str_t *subject,
         return NGX_ERROR;       /* not connected    */
     }
 
+    /*
+     * Publish has always refused a subject over 512 bytes; subscribe did
+     * not, and ngx_snprintf cut the line at the size of header, CR LF and
+     * all, so the server read the next message as part of this one.
+     */
+    if (subject == NULL || subject->len > 512
+        || ngx_nats_check_subject(subject) != NGX_OK)
+    {
+        return NGX_DECLINED;
+    }
+
     cd = &nd->cd;
 
-    sid = ++cd->next_id;
+    sid = cd->next_id + 1;
+
+    /* no queue support for now... */
+    p = ngx_snprintf(header, sizeof(header), "SUB %V %ui\r\n", subject, sid);
+
+    if (max > 0) {
+        p = ngx_snprintf(p, header + sizeof(header) - p,
+                         "UNSUB %ui %ui\r\n", sid, max);
+    }
+
+    /*
+     * Room first, the subscription second: it used to be registered
+     * before the line was written, and a line that did not fit left a
+     * subscription behind that the server never heard of.
+     */
+    rc = ngx_nats_reserve(nc, p - header);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
     sub = ngx_nats_add_subscription(nc, sid);
     if (sub == NULL) {
         return NGX_ERROR;
     }
+
+    cd->next_id = sid;
 
     sub->client                     = client;
     sub->handle_msg                 = handle_msg;
@@ -1594,20 +1738,7 @@ ngx_nats_subscribe(ngx_nats_client_t *client, ngx_str_t *subject,
     sub->max                        = max;
     sub->recv                       = 0;
 
-    /* no queue support for now... */
-    p = ngx_snprintf(header, sizeof(header), "SUB %V %ui\r\n", subject, sid);
-    rc = ngx_nats_add_message(nc, (char*)header, (p - header));
-    if (rc != NGX_OK) {
-        return rc;
-    }
-
-    if (max > 0) {
-        p = ngx_snprintf(header, sizeof(header), "UNSUB %ui %ui\r\n", sid, max);
-        rc = ngx_nats_add_message(nc, (char*)header, (p - header));
-        if (rc != NGX_OK) {
-            return rc;
-        }
-    }
+    ngx_nats_add_message(nc, (char *) header, (p - header));
 
     ngx_nats_flush(nd->nc);
 
@@ -1642,16 +1773,24 @@ ngx_nats_unsubscribe(ngx_nats_client_t *client, ngx_int_t sid)
         return NGX_ERROR;       /* not connected    */
     }
 
+    if (ngx_nats_get_subscription(nc, sid) == NULL) {
+        return NGX_DECLINED;
+    }
+
+    p = ngx_snprintf(header, sizeof(header), "UNSUB %ui\r\n",  sid);
+
+    /* a subscription stays as long as its UNSUB cannot go out */
+    rc = ngx_nats_reserve(nc, p - header);
+    if (rc != NGX_OK) {
+        return rc;
+    }
+
     removed = ngx_nats_remove_subscription(nc, sid);
     if (removed == 0) {
         return NGX_DECLINED;
     }
 
-    p = ngx_snprintf(header, sizeof(header), "UNSUB %ui\r\n",  sid);
-    rc = ngx_nats_add_message(nc, (char*)header, (p - header));
-    if (rc != NGX_OK) {
-        return rc;
-    }
+    ngx_nats_add_message(nc, (char *) header, (p - header));
 
     ngx_nats_flush(nd->nc);
 
