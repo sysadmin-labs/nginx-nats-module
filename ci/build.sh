@@ -17,6 +17,10 @@
 #
 # nginx lands in $CI_WORK, ./ci-work by default, and is reused on a
 # second run.  A warning from this module's own source fails the build.
+#
+# CI_TEST_MODULE=1 adds ci/testmod, the consumer ci/pubsub.sh drives, in
+# the same mode as the module itself.  It is a test fixture and not part
+# of what this repository ships.
 
 set -eu
 
@@ -99,6 +103,9 @@ fi
 if [ -n "${CI_LD_OPT:-}" ]; then
 	set -- "$@" --with-ld-opt="$CI_LD_OPT"
 fi
+if [ -n "${CI_TEST_MODULE:-}" ]; then
+	set -- "$@" "$how=$SRC/ci/testmod"
+fi
 
 echo "== configure ($MODE)"
 ./configure --prefix="$PREFIX" --with-debug "$how=$SRC" "$@" \
@@ -109,7 +116,7 @@ echo "== make -j$JOBS"
 make -j"$JOBS" > "$WORK/make-$NGINX.log" 2>&1 ||
 	{ tail -40 "$WORK/make-$NGINX.log"; exit 1; }
 
-if grep -E "ngx_nats(_comm|_json|_protocol)?\.c.*warning" "$WORK/make-$NGINX.log"; then
+if grep -E "(ngx_nats(_comm|_json|_protocol)?|ngx_http_nats_test_module)\.c.*warning" "$WORK/make-$NGINX.log"; then
 	echo "ci/build.sh: the compiler warned about this module, see above" >&2
 	exit 1
 fi

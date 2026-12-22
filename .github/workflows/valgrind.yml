@@ -28,10 +28,16 @@ jobs:
         with:
           packages: valgrind
 
+      - name: Fetch the pinned nats-server
+        run: |
+          echo "NATS_SERVER=$(ci/get-nats-server.sh)" >> "$GITHUB_ENV"
+
       - name: Build nginx
         run: |
           . .github/versions.env
-          ci/build.sh "$NGINX_VERSION" "$HOME/nginx"
+          # with ci/testmod, which is inert unless its directive is used,
+          # for the publish and subscribe step below
+          CI_TEST_MODULE=1 ci/build.sh "$NGINX_VERSION" "$HOME/nginx"
 
       - name: Run the test suite under valgrind
         run: |
@@ -47,3 +53,12 @@ jobs:
             exit 1
           fi
           echo "valgrind found nothing"
+
+      - name: Exchange messages under valgrind
+        run: |
+          # The suite above never gets a message through.  The driver runs
+          # nginx under valgrind itself and fails on what valgrind reports
+          # against the code; the full-buffer check is left out there,
+          # since valgrind inspects every send() of a buffer of up to
+          # 256 MB byte by byte.
+          PUBSUB_VALGRIND=1 ci/pubsub.sh "$HOME/nginx/sbin/nginx"

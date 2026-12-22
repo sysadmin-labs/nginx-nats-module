@@ -1,0 +1,13 @@
+# A consumer of the interface in src/ngx_nats.h, built only for
+# ci/pubsub.sh: ci/build.sh adds it when CI_TEST_MODULE is set.  It is not
+# part of what this repository ships.
+ngx_addon_name=ngx_http_nats_test_module
+
+ngx_module_type=HTTP
+ngx_module_name=ngx_http_nats_test_module
+ngx_module_incs="$ngx_addon_dir/../../src"
+ngx_module_deps="$ngx_addon_dir/../../src/ngx_nats.h"
+ngx_module_srcs="$ngx_addon_dir/ngx_http_nats_test_module.c"
+ngx_module_libs=
+
+. auto/module

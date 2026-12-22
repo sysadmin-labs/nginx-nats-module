@@ -1,7 +1,7 @@
 # created by the test suite
 t/servroot/
 
-# created by ci/build.sh, ci/reload.sh and ci/nats.sh
+# created by ci/build.sh and the drivers under ci/
 ci-work/
 # created by the sanitizer workflow
 sanlog/

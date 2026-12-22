@@ -199,13 +199,26 @@ The suite needs [Test::Nginx](https://metacpan.org/pod/Test::Nginx) and a
 `nats-server` binary on the path:
 
 ```console
-ci/build.sh 1.31.6 /tmp/nginx-test
+ci/build.sh 1.31.11 /tmp/nginx-test
 TEST_NGINX_BINARY=/tmp/nginx-test/sbin/nginx prove -r t/
 ```
 
 `ci/nats.sh` goes further than the suite can: it runs a server against a
 real `nats-server`, takes that server away and brings it back, and checks
 in the log what the module did.
+
+`ci/pubsub.sh` exchanges messages through the interface.  It needs
+`ci/testmod`, a small HTTP module that calls publish, subscribe and
+unsubscribe and answers with what they returned; it is built only for
+this and is not part of the module:
+
+```console
+CI_TEST_MODULE=1 ci/build.sh 1.31.11 /tmp/nginx-pubsub
+ci/pubsub.sh /tmp/nginx-pubsub/sbin/nginx
+```
+
+The other end is `ci/natsclient.py`, which speaks the protocol over a
+plain socket and needs nothing beyond python3.
 
 ## Licence
 

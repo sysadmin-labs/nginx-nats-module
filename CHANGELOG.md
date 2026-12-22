@@ -59,6 +59,29 @@
   made; now the identifier is unknown and unsubscribe returns
   `NGX_DECLINED`.
 
+### Added
+
+- **`ci/pubsub.sh` exchanges messages through the interface.**  The module
+  has no consumer of its own, so `ci/testmod` is one, built only for this
+  by `CI_TEST_MODULE=1 ci/build.sh` and not part of the module: an HTTP
+  module whose locations call publish, subscribe and unsubscribe and answer
+  with what they returned.  The other end is `ci/natsclient.py`, the NATS
+  protocol over a plain socket with nothing to install.  Checked are a
+  unique payload in both directions, a reply subject, an empty payload, a
+  subscription with a maximum, silence after unsubscribe, the subscription
+  made again on the second server after the first one went away, an
+  identifier from the previous connection, the full write buffer, and the
+  refusals above; what must not arrive is checked behind a marker sent over
+  the same connection, not after a pause.  The NATS workflow runs it
+  against a built-in and a loadable build, the sanitizer workflow under
+  ASan and UBSan, the valgrind workflow under valgrind, without the
+  full-buffer part there.  Each fix above, taken back on its own, makes
+  its own check fail.
+
+- **The README states what delivery means**: at most once, nothing kept
+  across a reconnect, subscriptions to be made again from `connected`, and
+  every return value of publish, subscribe and unsubscribe.
+
 ## v0.1.1 (2026-12-12)
 
 - **A refused connect is reported once, and with the right reason.**  Every

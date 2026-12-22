@@ -50,6 +50,10 @@ jobs:
       # malloc when it is set.
       CI_CC_OPT: '-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1 -DNGX_DEBUG_PALLOC=1'
       CI_LD_OPT: '-fsanitize=address,undefined'
+      # ci/testmod goes into the same binary, so that ci/pubsub.sh runs
+      # the publish and subscribe paths under both sanitizers.  It is
+      # inert without its own directive, so the suite does not see it.
+      CI_TEST_MODULE: '1'
 
     steps:
       - uses: actions/checkout@v7
@@ -78,9 +82,11 @@ jobs:
           set -o pipefail
           # t/ only reaches the configuration parser.  This is the part that
           # walks the module at run time -- connect, CONNECT, INFO, PING,
-          # reconnect -- which is what the sanitizers are here for.
+          # reconnect, PUB, SUB, MSG, UNSUB and a write buffer at its
+          # limit -- which is what the sanitizers are here for.
           ci/nats.sh "$HOME/nginx/sbin/nginx" 2>&1 | tee -a sanitizer.log
           ci/refused.sh "$HOME/nginx/sbin/nginx" 2>&1 | tee -a sanitizer.log
+          ci/pubsub.sh "$HOME/nginx/sbin/nginx" 2>&1 | tee -a sanitizer.log
 
       - name: No findings allowed
         # Also after a failed suite, and above all then: a worker that ASan

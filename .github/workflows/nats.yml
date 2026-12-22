@@ -24,7 +24,11 @@ jobs:
     # Checked are the connection itself, the version the module reports,
     # the fall-over to the second entry of the list, the way back to the
     # first one, and that a CONNECT without a configured user carries no
-    # credentials.
+    # credentials.  ci/pubsub.sh then exchanges messages through the
+    # interface, by way of ci/testmod, a consumer built for nothing else:
+    # both directions, unsubscribe, the subscription made again on the
+    # second server, the full write buffer, and what has to be refused
+    # before it goes out.
 
     steps:
       - uses: actions/checkout@v7
@@ -64,3 +68,28 @@ jobs:
             ci/nats.sh "$HOME/ngx-dyn/sbin/nginx"
           NATS_LOAD_MODULE=$1 REFUSED_PORT=18480 \
             ci/refused.sh "$HOME/ngx-dyn/sbin/nginx"
+
+      - name: Build the server with the test consumer
+        run: |
+          . .github/versions.env
+          CI_TEST_MODULE=1 ci/build.sh "$NGINX_VERSION" "$HOME/ngx-pubsub"
+
+      - name: Exchange messages through the interface
+        run: ci/pubsub.sh "$HOME/ngx-pubsub/sbin/nginx"
+
+      - name: Build both as loadable objects
+        run: |
+          . .github/versions.env
+          CI_TEST_MODULE=1 ci/build.sh "$NGINX_VERSION" "$HOME/ngx-pubsub-dyn" dynamic
+
+      - name: Exchange messages through the loaded interface
+        run: |
+          # Named, not globbed: the consumer resolves the interface's
+          # symbols when it is loaded, so the NATS module has to come
+          # first, and the glob would sort it second.
+          mods=$HOME/ngx-pubsub-dyn/modules
+          for so in ngx_nats_module.so ngx_http_nats_test_module.so; do
+            [ -f "$mods/$so" ] || { echo "$so was not built" >&2; exit 1; }
+          done
+          PUBSUB_LOAD_MODULES="$mods/ngx_nats_module.so $mods/ngx_http_nats_test_module.so" \
+            PUBSUB_PORT=18520 ci/pubsub.sh "$HOME/ngx-pubsub-dyn/sbin/nginx"
