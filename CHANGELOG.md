@@ -121,6 +121,38 @@
   across a reconnect, subscriptions to be made again from `connected`, and
   every return value of publish, subscribe and unsubscribe.
 
+## v0.1.2 (2026-12-13)
+
+This release went out without its section here; it is written down after
+the fact, from the release notes and the two commits it carried.
+
+- **A server that announces no `version` no longer takes the worker down.**
+  INFO carries no mandatory field, so the pointer to the version stayed
+  NULL, and the connect line printed it with `%V`: signal 11 on every
+  connect to such a server.
+
+- **The version a server announces can no longer forge a log line.**  It
+  went into the log unfiltered on every successful connect, so a server
+  could put a line break and a line of nginx' own shape into it.  The error
+  text beside it has been filtered since v0.1.1; the version was missed.
+
+- **A refused connect is reported once per reason.**  The module retries
+  for as long as nginx runs, and wrote the reason out on every attempt: two
+  lines every two seconds at the default interval, around 86000 a day.
+  Each new reason is reported once now, and a connection that comes up
+  resets it.
+
+- **The MSG length parser no longer wraps.**  It multiplied the digits from
+  the wire into a signed accumulator without a bound, so a long enough run
+  wrapped into a negative length, the wrapped sum passed the buffer check,
+  and the next read reached outside the buffer.  It is bounded the way
+  `ngx_atoi()` is, and a run longer than an `ngx_int_t` holds is refused.
+
+- **`ci/refused.sh` asks for one refusal, not four**, which had written the
+  flood into the test itself.  It reads the server's own log to show the
+  module kept trying, and drives two servers that complete the handshake:
+  one announcing no version, one whose version carries a forged line.
+
 ## v0.1.1 (2026-12-12)
 
 - **A refused connect is reported once, and with the right reason.**  Every
