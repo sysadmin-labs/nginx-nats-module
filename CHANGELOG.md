@@ -4,6 +4,18 @@
 
 ### Fixed
 
+- **`disconnected` runs once the connection is gone, and `connected` may
+  be NULL.**  The clients were told of a lost connection while `nd->nc`
+  still pointed at it, READY.  A publish from the callback was written to
+  the socket just closed, the failed send closed the connection again
+  from inside the first close, and both closes went on to reconnect; the
+  worker died on what the inner one had reset.  The callbacks now run
+  after the state is cleared, where a publish gets `NGX_ERROR`.  A client
+  that left `connected` NULL took the worker down on its first connect,
+  where `disconnected` had always been checked; both are now optional.
+  `ci/testmod` publishes from its `disconnected` callback and registers a
+  second client with neither callback.
+
 - **A connection that closes inside a callback is left alone afterwards.**
   A client's code runs inside the module: the connected callback, a
   message handler, and every publish flushes at once.  A send that fails

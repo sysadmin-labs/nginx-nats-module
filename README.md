@@ -167,6 +167,8 @@ What the module promises about a message, and what it does not:
 - Every subscription ends with its connection.  The module calls
   `disconnected`, later `connected` on the next connection, and a client
   that wants its subscriptions back makes them again from `connected`.
+  Both callbacks are optional.  When `disconnected` runs, the connection
+  is already gone: a publish from there returns `NGX_ERROR`.
 - An identifier from `ngx_nats_subscribe()` is valid until
   `disconnected`.  Identifiers are not used twice in a worker, so an old
   one is answered with `NGX_DECLINED` and never ends a newer subscription.

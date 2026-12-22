@@ -321,7 +321,7 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
     ngx_connection_t   *c  = nc->pc.connection;
     ngx_nats_data_t    *nd = nc->nd;
     ngx_nats_client_t **pclient;
-    ngx_int_t           i, n, immediate;
+    ngx_int_t           i, n, immediate, was_ready;
 
     nd->generation++;
 
@@ -342,6 +342,7 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
     }
 
     immediate = 0;
+    was_ready = (nc->state == NGX_NATS_STATE_READY);
 
     if (!(nc->state & NGX_NATS_STATE_BYTES_EXCHANGED)) {
 
@@ -357,17 +358,6 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
         ngx_log_error(NGX_LOG_WARN, nc->nd->log, 0,
             "disconnected from NATS at '%V'",
             &nc->server->url);
-
-        /* Call disconnected in clients */
-
-        n       = nd->cd.clients.nelts;
-        pclient = nd->cd.clients.elts;
-
-        for (i = 0; i < n; i++, pclient++) {
-            if ((*pclient)->disconnected) {
-                (*pclient)->disconnected(*pclient);
-            }
-        }
 
     } else {
 
@@ -406,6 +396,27 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
     /* clear buffers */
     ngx_nats_buf_reset(nd->nc_read_buf);
     ngx_nats_buf_reset(nd->nc_write_buf);
+
+    /*
+     * The clients hear of it only now that the connection is gone from
+     * nd.  They were called while nd->nc still pointed at it, READY, so
+     * a publish from the disconnected callback was written to the socket
+     * just closed: the send failed, the failure closed the connection a
+     * second time, from inside the first close, and both went on to
+     * reconnect, the outer one on what the inner one had reset, which
+     * took the worker down.  Now such a publish is told NGX_ERROR, as at
+     * any other moment without a connection.
+     */
+    if (was_ready) {
+        n       = nd->cd.clients.nelts;
+        pclient = nd->cd.clients.elts;
+
+        for (i = 0; i < n; i++, pclient++) {
+            if ((*pclient)->disconnected) {
+                (*pclient)->disconnected(*pclient);
+            }
+        }
+    }
 
     if (reconnect != 0) {
 
@@ -638,6 +649,16 @@ ngx_nats_connection_ready(ngx_nats_connection_t *nc)
     generation = nd->generation;
 
     for (i = 0; i < n; i++, pclient++) {
+
+        /*
+         * Both callbacks are optional, as disconnected always was;
+         * connected was called without a look and a client that left it
+         * NULL took the worker down on its first connect.
+         */
+        if ((*pclient)->connected == NULL) {
+            continue;
+        }
+
         (*pclient)->connected(*pclient);
 
         /* the client may have caused the connection to close */
@@ -1615,7 +1636,9 @@ ngx_nats_add_client(ngx_nats_client_t *client)
         return NGX_OK;
     }
 
-    client->connected(client);
+    if (client->connected) {
+        client->connected(client);
+    }
 
     return NGX_OK;
 }

@@ -25,6 +25,10 @@
  * connection changed, the way a real consumer has to: the NATS module
  * drops every subscription when a connection ends.
  *
+ * The disconnected callback publishes, as a consumer saying goodbye
+ * might, and keeps what that returned.  A second client registers with
+ * neither callback; both are optional.
+ *
  * State is per worker; the driver runs one.
  */
 
@@ -98,6 +102,7 @@ static ngx_pool_t                *ngx_http_nats_test_pool;
 static ngx_array_t               *ngx_http_nats_test_msgs;
 static ngx_http_nats_test_sub_t   ngx_http_nats_test_subs[NGX_HTTP_NATS_TEST_SUBS];
 static ngx_nats_client_t          ngx_http_nats_test_client;
+static ngx_nats_client_t          ngx_http_nats_test_bare_client;
 static ngx_uint_t                 ngx_http_nats_test_registered;
 
 static ngx_uint_t                 ngx_http_nats_test_connected_now;
@@ -108,6 +113,8 @@ static ngx_uint_t                 ngx_http_nats_test_resubscribe_failed;
 static ngx_uint_t                 ngx_http_nats_test_cut_on_connect;
 static ngx_uint_t                 ngx_http_nats_test_cuts;
 static ngx_int_t                  ngx_http_nats_test_cut_rc;
+static ngx_int_t                  ngx_http_nats_test_disc_rc;
+static ngx_uint_t                 ngx_http_nats_test_in_disconnected;
 
 
 static ngx_command_t  ngx_http_nats_test_commands[] = {
@@ -300,9 +307,22 @@ ngx_http_nats_test_disconnected(ngx_nats_client_t *client)
 {
     ngx_http_nats_test_sub_t  *s;
     ngx_uint_t                 i;
+    ngx_str_t                  bye = ngx_string("t.bye");
 
     ngx_http_nats_test_connected_now = 0;
     ngx_http_nats_test_disconnects++;
+
+    /*
+     * There is no connection any more, so this has to be refused.  The
+     * guard keeps a module that calls back from in here again from
+     * recursing without end; the count above still shows it.
+     */
+    if (!ngx_http_nats_test_in_disconnected) {
+        ngx_http_nats_test_in_disconnected = 1;
+        ngx_http_nats_test_disc_rc = ngx_nats_publish(client, &bye, NULL,
+                                                      (u_char *) "bye", 3);
+        ngx_http_nats_test_in_disconnected = 0;
+    }
 
     for (i = 0; i < NGX_HTTP_NATS_TEST_SUBS; i++) {
         s = &ngx_http_nats_test_subs[i];
@@ -634,8 +654,8 @@ ngx_http_nats_test_state(ngx_http_request_t *r)
     ngx_chain_t                out;
 
     len = sizeof("connected= connects= disconnects= resubscribed= "
-                 "resubscribe_failed= cuts= cut_rc=\n") - 1
-          + 7 * NGX_INT_T_LEN;
+                 "resubscribe_failed= cuts= cut_rc= disc_rc=\n") - 1
+          + 8 * NGX_INT_T_LEN;
 
     for (i = 0; i < NGX_HTTP_NATS_TEST_SUBS; i++) {
         s = &ngx_http_nats_test_subs[i];
@@ -653,14 +673,15 @@ ngx_http_nats_test_state(ngx_http_request_t *r)
     b->last = ngx_sprintf(b->last,
                           "connected=%ui connects=%ui disconnects=%ui "
                           "resubscribed=%ui resubscribe_failed=%ui "
-                          "cuts=%ui cut_rc=%i\n",
+                          "cuts=%ui cut_rc=%i disc_rc=%i\n",
                           ngx_http_nats_test_connected_now,
                           ngx_http_nats_test_connects,
                           ngx_http_nats_test_disconnects,
                           ngx_http_nats_test_resubscribed,
                           ngx_http_nats_test_resubscribe_failed,
                           ngx_http_nats_test_cuts,
-                          ngx_http_nats_test_cut_rc);
+                          ngx_http_nats_test_cut_rc,
+                          ngx_http_nats_test_disc_rc);
 
     for (i = 0; i < NGX_HTTP_NATS_TEST_SUBS; i++) {
         s = &ngx_http_nats_test_subs[i];
@@ -988,6 +1009,12 @@ ngx_http_nats_test_init_process(ngx_cycle_t *cycle)
     ngx_http_nats_test_client.data = NULL;
 
     rc = ngx_nats_add_client(&ngx_http_nats_test_client);
+
+    if (rc == NGX_OK) {
+        ngx_memzero(&ngx_http_nats_test_bare_client,
+                    sizeof(ngx_nats_client_t));
+        rc = ngx_nats_add_client(&ngx_http_nats_test_bare_client);
+    }
 
     if (rc != NGX_OK) {
         ngx_log_error(NGX_LOG_EMERG, cycle->log, 0,

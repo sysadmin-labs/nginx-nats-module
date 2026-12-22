@@ -316,6 +316,9 @@ fi
 
 ext_sub "$N1" 't.>' ext1
 
+# ci/testmod registers a second client without either callback, so the
+# connect above was already a statement about that.
+
 echo "--- the write buffer keeps its pending bytes when it grows ---"
 expect_rc "after a partial send and a growth" "rc=0 pending=6 bytes=456789" \
 	"$(api /buffer)"
@@ -576,6 +579,7 @@ c0=$(value_of connects "$first")
 d0=$(value_of disconnects "$first")
 r0=$(value_of resubscribed "$first")
 was=$(count_log "connected to NATS at '127\.0\.0\.1:$N2'")
+dl0=$(count_log "disconnected from NATS at '127\.0\.0\.1:$N1'")
 stop_nats 1
 if await_more "connected to NATS at '127\.0\.0\.1:$N2'" "${was:-0}" &&
 	await_state "^connected=1 connects=$((c0 + 1)) disconnects=$((d0 + 1)) "; then
@@ -586,6 +590,11 @@ else
 	exit 1
 fi
 state=$(api /state)
+# The disconnected callback publishes; there is no connection to take it.
+expect_rc "publish from the disconnected callback" "$ERROR" \
+	"$(value_of disc_rc "$(echo "$state" | head -1)")"
+expect_rc "disconnects logged for the move" 1 \
+	"$(($(count_log "disconnected from NATS at '127\.0\.0\.1:$N1'") - dl0))"
 r1=$(value_of resubscribed "$(echo "$state" | head -1)")
 expect_rc "subscriptions made again" 1 "$((r1 - r0))"
 sid_new=$(echo "$state" | sed -n 's/^sub t\.in sid=\([0-9-]*\) .*/\1/p')
