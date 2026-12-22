@@ -13,7 +13,11 @@
  *     nats_test state;
  *     nats_test received;   optional ?subject=
  *     nats_test buffer;     grows a buffer that is partly sent
+ *     nats_test cut;        ?arm=connect or ?arm=ping, see below
  *
+ * A subscription made with &cut=1 cuts the connection from inside its
+ * message handler and publishes after it, so that the send fails and the
+ * connection closes while the NATS module is still inside its read loop.
  * Every answer is plain text, "rc=<n>" or "sid=<n>" with what the
  * interface returned, so that the driver checks return codes and not a
  * status the module made up.  A subscription made with keep=1, the
@@ -31,6 +35,12 @@
 #include "ngx_nats.h"
 #include "ngx_nats_comm.h"
 
+#include <sys/socket.h>
+
+
+/* the NATS module's own state, for the hooks that cut its connection */
+extern ngx_nats_data_t  *ngx_nats_data;
+
 
 #define NGX_HTTP_NATS_TEST_SUBS     16
 #define NGX_HTTP_NATS_TEST_KEEP     1024    /* bytes kept of a payload */
@@ -43,12 +53,14 @@ typedef enum {
     NGX_HTTP_NATS_TEST_FLOOD,
     NGX_HTTP_NATS_TEST_STATE,
     NGX_HTTP_NATS_TEST_RECEIVED,
-    NGX_HTTP_NATS_TEST_BUFFER
+    NGX_HTTP_NATS_TEST_BUFFER,
+    NGX_HTTP_NATS_TEST_CUT
 } ngx_http_nats_test_op_e;
 
 
 typedef struct {
     ngx_uint_t      used;
+    ngx_uint_t      cut;
     ngx_uint_t      keep;
     ngx_int_t       max;
     ngx_int_t       sid;
@@ -93,6 +105,9 @@ static ngx_uint_t                 ngx_http_nats_test_connects;
 static ngx_uint_t                 ngx_http_nats_test_disconnects;
 static ngx_uint_t                 ngx_http_nats_test_resubscribed;
 static ngx_uint_t                 ngx_http_nats_test_resubscribe_failed;
+static ngx_uint_t                 ngx_http_nats_test_cut_on_connect;
+static ngx_uint_t                 ngx_http_nats_test_cuts;
+static ngx_int_t                  ngx_http_nats_test_cut_rc;
 
 
 static ngx_command_t  ngx_http_nats_test_commands[] = {
@@ -140,6 +155,57 @@ ngx_module_t  ngx_http_nats_test_module = {
 
 
 /*
+ * Take the connection away under the module's feet: after shutdown() the
+ * next send() fails with EPIPE, and the next read finds the end.  What a
+ * peer that resets the connection does, at a moment of the test's
+ * choosing.
+ */
+static ngx_int_t
+ngx_http_nats_test_cut_socket(void)
+{
+    ngx_connection_t  *c;
+
+    if (ngx_nats_data == NULL || ngx_nats_data->nc == NULL) {
+        return NGX_DECLINED;
+    }
+
+    c = ngx_nats_data->nc->pc.connection;
+
+    if (c == NULL || c->fd == (ngx_socket_t) -1) {
+        return NGX_DECLINED;
+    }
+
+    if (shutdown(c->fd, SHUT_RDWR) == -1) {
+        return NGX_ERROR;
+    }
+
+    ngx_http_nats_test_cuts++;
+
+    return NGX_OK;
+}
+
+
+/*
+ * Cut, then publish, so that the flush inside the publish is what finds
+ * the connection gone and closes it: from inside whichever callback this
+ * runs in.  What the publish returned is kept for /state.
+ */
+static void
+ngx_http_nats_test_cut_and_publish(ngx_nats_client_t *client)
+{
+    ngx_str_t  subject = ngx_string("t.after-cut");
+
+    if (ngx_http_nats_test_cut_socket() != NGX_OK) {
+        ngx_http_nats_test_cut_rc = 1;      /* nothing to cut */
+        return;
+    }
+
+    ngx_http_nats_test_cut_rc = ngx_nats_publish(client, &subject, NULL,
+                                                 (u_char *) "x", 1);
+}
+
+
+/*
  * Callbacks the NATS module calls.
  */
 
@@ -179,6 +245,11 @@ ngx_http_nats_test_handle_msg(ngx_nats_message_t *m)
     ngx_log_error(NGX_LOG_INFO, ngx_cycle->log, 0,
                   "nats test: message on sid %i for \"%V\", %uz bytes",
                   m->sid, s ? &s->subject : &msg->subject, m->data.len);
+
+    if (s != NULL && s->cut) {
+        s->cut = 0;
+        ngx_http_nats_test_cut_and_publish(m->client);
+    }
 }
 
 
@@ -215,6 +286,11 @@ ngx_http_nats_test_connected(ngx_nats_client_t *client)
             s->sid = 0;
             ngx_http_nats_test_resubscribe_failed++;
         }
+    }
+
+    if (ngx_http_nats_test_cut_on_connect) {
+        ngx_http_nats_test_cut_on_connect = 0;
+        ngx_http_nats_test_cut_and_publish(client);
     }
 }
 
@@ -487,6 +563,7 @@ ngx_http_nats_test_sub(ngx_http_request_t *r)
 
     s->max = ngx_http_nats_test_int_arg(r, "max", 0);
     s->keep = ngx_http_nats_test_int_arg(r, "keep", 1) ? 1 : 0;
+    s->cut = ngx_http_nats_test_int_arg(r, "cut", 0) ? 1 : 0;
 
     sid = ngx_nats_subscribe(&ngx_http_nats_test_client, &s->subject, s->max,
                              ngx_http_nats_test_handle_msg, s);
@@ -557,7 +634,8 @@ ngx_http_nats_test_state(ngx_http_request_t *r)
     ngx_chain_t                out;
 
     len = sizeof("connected= connects= disconnects= resubscribed= "
-                 "resubscribe_failed=\n") - 1 + 5 * NGX_INT_T_LEN;
+                 "resubscribe_failed= cuts= cut_rc=\n") - 1
+          + 7 * NGX_INT_T_LEN;
 
     for (i = 0; i < NGX_HTTP_NATS_TEST_SUBS; i++) {
         s = &ngx_http_nats_test_subs[i];
@@ -574,12 +652,15 @@ ngx_http_nats_test_state(ngx_http_request_t *r)
 
     b->last = ngx_sprintf(b->last,
                           "connected=%ui connects=%ui disconnects=%ui "
-                          "resubscribed=%ui resubscribe_failed=%ui\n",
+                          "resubscribed=%ui resubscribe_failed=%ui "
+                          "cuts=%ui cut_rc=%i\n",
                           ngx_http_nats_test_connected_now,
                           ngx_http_nats_test_connects,
                           ngx_http_nats_test_disconnects,
                           ngx_http_nats_test_resubscribed,
-                          ngx_http_nats_test_resubscribe_failed);
+                          ngx_http_nats_test_resubscribe_failed,
+                          ngx_http_nats_test_cuts,
+                          ngx_http_nats_test_cut_rc);
 
     for (i = 0; i < NGX_HTTP_NATS_TEST_SUBS; i++) {
         s = &ngx_http_nats_test_subs[i];
@@ -707,6 +788,54 @@ ngx_http_nats_test_buffer(ngx_http_request_t *r)
 }
 
 
+/*
+ * ?arm=connect cuts the connection now, from here, and arms the connected
+ * callback to cut the next one from inside: the module closes this one
+ * through its read path, reconnects, and has the next one closed while it
+ * is still calling its clients.
+ *
+ * ?arm=ping cuts the connection and runs the ping timer's handler at
+ * once, as its expiry would: the PING it flushes is the send that fails.
+ */
+static ngx_int_t
+ngx_http_nats_test_cut(ngx_http_request_t *r)
+{
+    ngx_str_t     arm;
+    ngx_event_t  *ev;
+    ngx_int_t     rc;
+
+    if (ngx_http_nats_test_arg(r, "arm", &arm) != NGX_OK) {
+        return NGX_HTTP_BAD_REQUEST;
+    }
+
+    if (arm.len == 7 && ngx_strncmp(arm.data, "connect", 7) == 0) {
+        ngx_http_nats_test_cut_on_connect = 1;
+        rc = ngx_http_nats_test_cut_socket();
+        return ngx_http_nats_test_reply(r, "rc=%i\n", rc);
+    }
+
+    if (arm.len == 4 && ngx_strncmp(arm.data, "ping", 4) == 0) {
+
+        if (ngx_nats_data == NULL || ngx_nats_data->nc == NULL
+            || ngx_nats_data->nc->ping_timer.handler == NULL)
+        {
+            return ngx_http_nats_test_reply(r, "rc=%i\n", NGX_DECLINED);
+        }
+
+        ev = &ngx_nats_data->nc->ping_timer;
+
+        rc = ngx_http_nats_test_cut_socket();
+        if (rc == NGX_OK) {
+            ev->handler(ev);
+        }
+
+        return ngx_http_nats_test_reply(r, "rc=%i\n", rc);
+    }
+
+    return NGX_HTTP_BAD_REQUEST;
+}
+
+
 static ngx_int_t
 ngx_http_nats_test_handler(ngx_http_request_t *r)
 {
@@ -741,6 +870,8 @@ ngx_http_nats_test_handler(ngx_http_request_t *r)
         return ngx_http_nats_test_state(r);
     case NGX_HTTP_NATS_TEST_BUFFER:
         return ngx_http_nats_test_buffer(r);
+    case NGX_HTTP_NATS_TEST_CUT:
+        return ngx_http_nats_test_cut(r);
     default:
         return ngx_http_nats_test_received(r);
     }
@@ -784,6 +915,7 @@ ngx_http_nats_test(ngx_conf_t *cf, ngx_command_t *cmd, void *conf)
         { ngx_string("state"), NGX_HTTP_NATS_TEST_STATE },
         { ngx_string("received"), NGX_HTTP_NATS_TEST_RECEIVED },
         { ngx_string("buffer"), NGX_HTTP_NATS_TEST_BUFFER },
+        { ngx_string("cut"), NGX_HTTP_NATS_TEST_CUT },
         { ngx_null_string, 0 }
     };
 

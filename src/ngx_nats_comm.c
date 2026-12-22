@@ -323,6 +323,8 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
     ngx_nats_client_t **pclient;
     ngx_int_t           i, n, immediate;
 
+    nd->generation++;
+
     if (nc->ping_timer.timer_set) {
         ngx_del_timer(&nc->ping_timer);
     }
@@ -434,7 +436,9 @@ ngx_nats_close_connection(ngx_nats_connection_t *nc, ngx_int_t reason,
 static void
 ngx_nats_ping_handler(ngx_event_t *ev)
 {
-    ngx_nats_connection_t *nc = ev->data;
+    ngx_nats_connection_t  *nc = ev->data;
+    ngx_nats_data_t        *nd;
+    ngx_uint_t              generation;
 
     /*
      * This returned at once unless ev->timer_set was on, to keep out of
@@ -446,10 +450,23 @@ ngx_nats_ping_handler(ngx_event_t *ev)
      * sent, whatever "ping" said.
      */
 
+    nd = nc->nd;
+    generation = nd->generation;
+
     ngx_nats_add_message(nc, "PING\r\n", 6);
     ngx_nats_flush(nc);
 
-    ngx_add_timer(&nc->ping_timer, nc->nd->nccf->ping_interval);
+    /*
+     * A failed send closes the connection, and the reconnect that
+     * follows at once resets the pool nc came from: the timer was then
+     * set again on memory that already held, or was about to hold, the
+     * next connection, with a handler of NULL.
+     */
+    if (nd->generation != generation) {
+        return;
+    }
+
+    ngx_add_timer(&nc->ping_timer, nd->nccf->ping_interval);
 
     // make sure this timer can be canceled immediately when worker processes
     // exit gracefully
@@ -585,6 +602,7 @@ ngx_nats_connection_ready(ngx_nats_connection_t *nc)
     ngx_log_t          *log = nd->log;
     ngx_nats_client_t **pclient;
     ngx_int_t           i, n;
+    ngx_uint_t          generation;
     u_char              vertext[64];
 
     ngx_nats_conn_err_reported = 0;
@@ -617,9 +635,15 @@ ngx_nats_connection_ready(ngx_nats_connection_t *nc)
 
     n       = nd->cd.clients.nelts;
     pclient = nd->cd.clients.elts;
+    generation = nd->generation;
 
     for (i = 0; i < n; i++, pclient++) {
         (*pclient)->connected(*pclient);
+
+        /* the client may have caused the connection to close */
+        if (nd->generation != generation) {
+            return NGX_ABORT;
+        }
     }
 
     return NGX_OK;
@@ -854,11 +878,13 @@ DONE:
 static ngx_int_t
 _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
 {
-    ngx_int_t       rc, skip;
-    ngx_nats_msg_t  msg;
-    ngx_str_t       bytes;
-    char           *ce;
-    u_char          errtext[256];
+    ngx_int_t        rc, skip;
+    ngx_nats_msg_t   msg;
+    ngx_str_t        bytes;
+    char            *ce;
+    u_char           errtext[256];
+    ngx_nats_data_t *nd = nc->nd;
+    ngx_uint_t       generation = nd->generation;
 
     if (buf->pos == buf->end) {
         ngx_nats_buf_compact(buf);
@@ -1005,6 +1031,11 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
             nc->state = NGX_NATS_STATE_READY;
 
             ngx_nats_connection_ready(nc);
+
+            /* see below */
+            if (nd->generation != generation) {
+                return NGX_ABORT;
+            }
         }
 
         /* otherwise just ignore */
@@ -1038,6 +1069,19 @@ _nats_process_buffer_msg(ngx_nats_connection_t *nc, ngx_nats_buf_t *buf)
     else if (msg.type == NGX_NATS_MSG_MSG) {
 
         ngx_nats_process_msg(nc, buf, &msg);
+
+        /*
+         * The handler is the client's code, and whatever it publishes is
+         * flushed at once: a send that fails closes the connection right
+         * there, and reconnecting resets the buffer and the pool nc lives
+         * in.  The loop then went on with buf->pos past buf->end, which
+         * made the length of what was left wrap, and with an nc that was
+         * freed.  Once the connection is gone, the message is the last
+         * one it delivers.
+         */
+        if (nd->generation != generation) {
+            return NGX_ABORT;
+        }
 
     } else {
 
@@ -1586,6 +1630,7 @@ ngx_nats_publish(ngx_nats_client_t *client, ngx_str_t *subject,
     u_char                  header[512+64];   /* TODO: !! */
     u_char                 *p;
     ngx_int_t               rc;
+    ngx_uint_t              generation;
 
     if (nd == NULL) {
         return NGX_ABORT;   /* nats not defined in the config */
@@ -1661,7 +1706,14 @@ ngx_nats_publish(ngx_nats_client_t *client, ngx_str_t *subject,
 
     ngx_nats_add_message(nc, "\r\n", 2);
 
-    ngx_nats_flush(nd->nc);
+    generation = nd->generation;
+
+    ngx_nats_flush(nc);
+
+    /* the send failed and the connection, the message with it, is gone */
+    if (nd->generation != generation) {
+        return NGX_ERROR;
+    }
 
     return NGX_OK;
 }
@@ -1679,6 +1731,7 @@ ngx_nats_subscribe(ngx_nats_client_t *client, ngx_str_t *subject,
     u_char                      header[512+128];  /* SUB and UNSUB */
     u_char                     *p;
     ngx_int_t                   sid, rc;
+    ngx_uint_t                  generation;
 
     if (nd == NULL) {
         return NGX_ABORT;   /* nats not defined in the config */
@@ -1743,7 +1796,14 @@ ngx_nats_subscribe(ngx_nats_client_t *client, ngx_str_t *subject,
 
     ngx_nats_add_message(nc, (char *) header, (p - header));
 
-    ngx_nats_flush(nd->nc);
+    generation = nd->generation;
+
+    ngx_nats_flush(nc);
+
+    /* closed in the flush, and the subscription went with it */
+    if (nd->generation != generation) {
+        return NGX_ERROR;
+    }
 
     return sid;
 }

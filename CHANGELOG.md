@@ -4,6 +4,22 @@
 
 ### Fixed
 
+- **A connection that closes inside a callback is left alone afterwards.**
+  A client's code runs inside the module: the connected callback, a
+  message handler, and every publish flushes at once.  A send that fails
+  there closes the connection, and the reconnect that follows at once
+  resets the read buffer and the pool the connection lives in.  The read
+  loop then carried on with `pos` past `end`, so that the length of what
+  was left wrapped, and with a connection that was freed; the ping
+  handler set its timer again on that memory, where the next connection's
+  ping timer stood with a handler of NULL.  Every close now counts a
+  generation, and each of these places compares it after the call and
+  stops when it moved.  A publish or subscribe whose flush ended the
+  connection returns `NGX_ERROR` instead of `NGX_OK`.  `ci/pubsub.sh` cuts
+  the socket from inside a message handler, from inside the connected
+  callback, and before the ping timer's send; with the checks taken out,
+  ASan reports each of the three.
+
 - **The `ping` directive is obeyed.**  The ping handler returned at once
   unless the timer was still marked as set, a guard against a shutdown
   path nginx no longer has; but nginx clears that mark before it calls a

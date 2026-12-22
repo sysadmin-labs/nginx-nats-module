@@ -176,6 +176,7 @@ http {
         location /state    { nats_test state; }
         location /received { nats_test received; }
         location /buffer   { nats_test buffer; }
+        location /cut      { nats_test cut; }
     }
 }
 CONF
@@ -261,6 +262,21 @@ await_file() {
 
 await_log() {
 	await_file "$LOG" "$1"
+}
+
+count_log() {
+	grep -cE "$1" "$LOG" 2> /dev/null || true
+}
+
+# Wait for a line the log holds more of than <count>.
+await_more() {
+	n=0
+	while [ $n -lt $TICKS ]; do
+		[ "$(count_log "$1")" -gt "$2" ] && return 0
+		n=$((n + 1))
+		tick
+	done
+	return 1
 }
 
 # An outside subscriber on a server; its messages land in $WORK/<name>.txt
@@ -489,11 +505,80 @@ if [ "$flood" = 1 ]; then
 	fi
 fi
 
+# --- connections closed under a callback ---------------------------------
+#
+# Where the module goes after a close decides what a missing check costs.
+# On the first server, with the second one up, a close reconnects at once,
+# to the second, and that resets the pool the closed connection lived in
+# before the code that caused the close has returned.  On the second, a
+# close waits for the reconnect timer and starts over at the first.  The
+# order below uses both.
+
+# Wait until the module counts <n> disconnects and is connected again, and
+# t.in is back on the server at <port> with monitoring on <monitor>.
+await_back() {
+	if ! await_state "^connected=1 connects=[0-9]* disconnects=$1 "; then
+		note "the module did not come back after the connection was cut"
+		api /state | head -1 | sed 's/^/  state: /' >&2
+		return 0
+	fi
+	$CLIENT subs "$3" t.in present || {
+		note "t.in was not made again after the cut"
+		return 0
+	}
+	$CLIENT pub "$2" t.in "$4"
+	if await_received t.in "$4"; then
+		echo "  connected again, t.in delivers"
+	else
+		note "t.in delivers nothing after the cut"
+	fi
+}
+
+cut_rc() {
+	value_of cut_rc "$(api /state | head -1)"
+}
+
+echo "--- a connection closed inside a message handler ---"
+# On the first server.  The handler cuts the socket and publishes, so the
+# send fails and the connection closes, and the module reconnects to the
+# second, while it is still in its read loop with two more messages in
+# the same read.
+d=$(disconnects)
+sid=$(value_of sid "$(api "/sub?subject=t.cut&max=1&keep=0&cut=1")")
+[ "${sid:-0}" -gt 0 ] || note "subscribe returned \"$sid\""
+$CLIENT subs "$M1" t.cut present || note "the server never saw t.cut"
+$CLIENT pub "$N1" t.cut "$TOK-20" t.in "$TOK-20b" t.in "$TOK-20c"
+await_back $((d + 1)) "$N2" "$M2" "$TOK-21"
+expect_rc "the publish that found the connection gone" "$ERROR" "$(cut_rc)"
+
+echo "--- a connection closed inside the connected callback ---"
+# Cut from here, on the second server: the reconnect timer takes the
+# module to the first, whose connected callback cuts again, and that
+# close goes on to the second at once, from inside the callback.
+d=$(disconnects)
+expect_rc "cut" 0 "$(value_of rc "$(api "/cut?arm=connect")")"
+await_back $((d + 2)) "$N2" "$M2" "$TOK-22"
+expect_rc "the publish that found the connection gone" "$ERROR" "$(cut_rc)"
+
+echo "--- a connection closed by the PING the ping timer sends ---"
+# On the second server.  The handler's PING is the send that fails; the
+# module goes back to the first on the reconnect timer, and the pool of
+# the closed connection is reset there, under whatever timer the handler
+# set on it afterwards.
+d=$(disconnects)
+expect_rc "cut" 0 "$(value_of rc "$(api "/cut?arm=ping")")"
+await_back $((d + 1)) "$N1" "$M1" "$TOK-23"
+
 echo "--- after the move to the second server, subscribe works again ---"
 ext_sub "$N2" 't.>' ext2
+first=$(api /state | head -1)
+c0=$(value_of connects "$first")
+d0=$(value_of disconnects "$first")
+r0=$(value_of resubscribed "$first")
+was=$(count_log "connected to NATS at '127\.0\.0\.1:$N2'")
 stop_nats 1
-if await_log "connected to NATS at '127\.0\.0\.1:$N2'" &&
-	await_state '^connected=1 connects=2 disconnects=1 '; then
+if await_more "connected to NATS at '127\.0\.0\.1:$N2'" "${was:-0}" &&
+	await_state "^connected=1 connects=$((c0 + 1)) disconnects=$((d0 + 1)) "; then
 	echo "  on the second server"
 else
 	note "the module never reached the second server"
@@ -501,7 +586,8 @@ else
 	exit 1
 fi
 state=$(api /state)
-expect_rc "subscriptions made again" 1 "$(value_of resubscribed "$(echo "$state" | head -1)")"
+r1=$(value_of resubscribed "$(echo "$state" | head -1)")
+expect_rc "subscriptions made again" 1 "$((r1 - r0))"
 sid_new=$(echo "$state" | sed -n 's/^sub t\.in sid=\([0-9-]*\) .*/\1/p')
 echo "  t.in now on identifier $sid_new"
 $CLIENT subs "$M2" t.in present || note "the second server never saw t.in"
@@ -513,25 +599,27 @@ await_file "$WORK/ext2.txt" "^t\.out - $TOK-11\$" ||
 	note "the payload never reached the subscriber on the second server"
 
 echo "--- the module sends a PING at the configured interval ---"
-# One PING goes out with CONNECT; every further one is the ping timer's,
-# at 200 ms here.
+# Counted from now on: one PING goes out with CONNECT, every further one
+# is the ping timer's, at 200 ms here.
+nats2_pings() {
+	grep -c '"c-nginx" - <<- \[PING\]' "$WORK/logs/nats2.log" || true
+}
+p0=$(nats2_pings)
 n=0
-pings=0
 while [ $n -lt $TICKS ]; do
-	pings=$(grep -c '"c-nginx" - <<- \[PING\]' "$WORK/logs/nats2.log" || true)
-	[ "${pings:-0}" -ge 4 ] && break
+	[ "$(nats2_pings)" -ge $((p0 + 4)) ] && break
 	n=$((n + 1))
 	tick
 done
-if [ "${pings:-0}" -ge 4 ]; then
-	echo "  $pings so far on the second server"
+if [ "$(nats2_pings)" -ge $((p0 + 4)) ]; then
+	echo "  $(($(nats2_pings) - p0)) more on the second server"
 else
-	note "only ${pings:-0} PING in $((TICKS / 10)) s on the second server, at ping 200ms"
+	note "$(($(nats2_pings) - p0)) PINGs on the second server, at ping 200ms"
 fi
 
 echo "--- an identifier from the previous connection is no one else's ---"
 # t.old was not made again, and its identifier was the first one.  Handed
-# back now it must not end the subscription that took its place.
+# back now it must not end a subscription that took it over.
 expect_rc "unsubscribe of identifier $sid_old" "$DECLINED" \
 	"$(value_of rc "$(api "/unsub?sid=$sid_old")")"
 $CLIENT pub "$N2" t.in "$TOK-12"

@@ -128,6 +128,14 @@ struct ngx_nats_data_s {
     ngx_event_t             reconnect_timer;
     ngx_int_t               nconnects;      /* unsuccessful connects        */
 
+    /*
+     * Counts the connections closed.  Code that calls out to a client,
+     * or flushes, compares it before and after: a different value means
+     * the connection it worked on is gone, and so may be its memory,
+     * because a reconnect resets the pool it came from.
+     */
+    ngx_uint_t              generation;
+
     ngx_nats_client_data_t  cd;
 
     ngx_nats_connection_t  *nc;             /* currently one only           */
